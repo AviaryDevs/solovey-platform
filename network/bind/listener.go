@@ -1,9 +1,9 @@
-package network
+package bind
 
 import (
 	"net"
 
-	"github.com/MalenkiySolovey/solovey-ui/logger"
+	logger "github.com/MalenkiySolovey/solovey-ui/logger"
 )
 
 type ListenResult struct {
@@ -17,8 +17,8 @@ type ListenResult struct {
 // ListenWithFallback opens a TCP listener on `addr`. When `host` is a literal
 // IP that the host kernel cannot bind (the typical "EADDRNOTAVAIL" error
 // after restoring a backup from another machine), the function logs a
-// warning and retries on every interface (host = ""). This keeps the panel
-// reachable so the operator can correct the listen address from the UI.
+// warning and retries on IPv4 loopback. This keeps the panel reachable locally
+// without silently widening an intentionally restricted bind to every interface.
 //
 // `host` is the bare host portion (no port) used by the caller to build
 // `addr`; pass an empty string when the address is already an "any"
@@ -41,9 +41,9 @@ func ListenWithFallbackResult(addr, host string, port string) (ListenResult, err
 	if !shouldFallback(err) || host == "" {
 		return result, err
 	}
-	fallback := net.JoinHostPort("", port)
+	fallback := net.JoinHostPort("127.0.0.1", port)
 	logger.Warningf(
-		"could not bind on %s (%v); falling back to %s. Update the listen address from the UI to silence this warning.",
+		"could not bind on %s (%v); falling back to loopback %s. Update the listen address from the UI to silence this warning.",
 		addr, err, fallback,
 	)
 	listener, fallbackErr := net.Listen("tcp", fallback)
