@@ -1,4 +1,6 @@
-package service
+//go:build !minimal
+
+package telegram_test
 
 import (
 	"bytes"
@@ -18,76 +20,19 @@ import (
 	"testing"
 	"time"
 
+	integrationtelegram "github.com/MalenkiySolovey/solovey-ui/componentkit/telegram"
+	telegramservice "github.com/MalenkiySolovey/solovey-ui/components/telegram/service"
 	"github.com/MalenkiySolovey/solovey-ui/database/model"
 	dbsqlite "github.com/MalenkiySolovey/solovey-ui/database/sqlite"
-	integrationtelegram "github.com/MalenkiySolovey/solovey-ui/internal/integrations/telegram"
+	backupenvelope "github.com/MalenkiySolovey/solovey-ui/internal/backup/envelope"
+	coreservice "github.com/MalenkiySolovey/solovey-ui/service"
 )
-
-type countingRoundTripper struct {
-	count atomic.Int32
-}
-
-func (r *countingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
-	r.count.Add(1)
-	return &http.Response{
-		StatusCode: http.StatusOK,
-		Body:       http.NoBody,
-		Header:     http.Header{},
-	}, nil
-}
-
-func (r *countingRoundTripper) Count() int {
-	return int(r.count.Load())
-}
-
-type statusRoundTripper struct {
-	status int
-}
-
-func (r statusRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
-	return &http.Response{
-		StatusCode: r.status,
-		Body:       http.NoBody,
-		Header:     http.Header{},
-	}, nil
-}
-
-type telegramServerRoundTripper struct {
-	base      *url.URL
-	transport http.RoundTripper
-}
-
-func (r telegramServerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	cloned := req.Clone(req.Context())
-	cloned.URL.Scheme = r.base.Scheme
-	cloned.URL.Host = r.base.Host
-	return r.transport.RoundTrip(cloned)
-}
-
-type captureRoundTripper struct {
-	req  *http.Request
-	body []byte
-}
-
-func (r *captureRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	r.req = req
-	body, err := io.ReadAll(req.Body)
-	if err != nil {
-		return nil, err
-	}
-	r.body = body
-	return &http.Response{
-		StatusCode: http.StatusOK,
-		Body:       http.NoBody,
-		Header:     http.Header{},
-	}, nil
-}
 
 func TestTelegramDisabledMakesNoOutboundCall(t *testing.T) {
 	initSettingTestDB(t)
 	rt := &countingRoundTripper{}
 
-	result := (&TelegramService{Client: &http.Client{Transport: rt, Timeout: time.Second}}).TestTelegram()
+	result := (&telegramservice.Service{Settings: testTelegramSettings{}, Client: &http.Client{Transport: rt, Timeout: time.Second}}).TestTelegram()
 	if result.Success || result.ErrorClass != "disabled" {
 		t.Fatalf("unexpected result: %#v", result)
 	}
@@ -130,7 +75,7 @@ func TestNewTelegramHTTPClientUsesHTTPProxySettings(t *testing.T) {
 
 func TestEncryptTelegramBackupRoundTrip(t *testing.T) {
 	plain := []byte("sqlite bytes")
-	encrypted, key, err := integrationtelegram.EncryptTelegramBackup(plain)
+	encrypted, key, err := backupenvelope.EncryptLegacy(plain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +109,7 @@ func TestSendTelegramDocumentSanitizesCaptionAndUsesMultipart(t *testing.T) {
 	enableTelegramForTest(t, settingService)
 	rt := &captureRoundTripper{}
 
-	result := (&TelegramService{Client: &http.Client{Transport: rt, Timeout: time.Second}}).SendTelegramDocument("backup.db.aes", []byte("encrypted"), "ok\r\nAuthorization: Bearer secret")
+	result := (&telegramservice.Service{Settings: testTelegramSettings{}, Client: &http.Client{Transport: rt, Timeout: time.Second}}).SendDocument("backup.db.aes", []byte("encrypted"), "ok\r\nAuthorization: Bearer secret")
 	if !result.Success {
 		t.Fatalf("unexpected result: %#v", result)
 	}
@@ -265,7 +210,7 @@ func TestTelegramInvalidProxySettingFailsBeforeOutbound(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	result := (&TelegramService{}).TestTelegram()
+	result := (&telegramservice.Service{Settings: testTelegramSettings{}}).TestTelegram()
 	if result.Success || result.ErrorClass != "proxy" {
 		t.Fatalf("unexpected result: %#v", result)
 	}
@@ -285,7 +230,7 @@ func TestTelegramStatusErrorClassMapping(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.want, func(t *testing.T) {
-			result := (&TelegramService{Client: &http.Client{Transport: statusRoundTripper{status: tt.status}, Timeout: time.Second}}).TestTelegram()
+			result := (&telegramservice.Service{Settings: testTelegramSettings{}, Client: &http.Client{Transport: statusRoundTripper{status: tt.status}, Timeout: time.Second}}).TestTelegram()
 			if result.Success || result.ErrorClass != tt.want {
 				t.Fatalf("unexpected result for %d: %#v", tt.status, result)
 			}
@@ -322,12 +267,12 @@ func TestTelegramSendParsesRetryAfterFrom429Response(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	telegramService := &TelegramService{Client: &http.Client{
+	telegramService := &telegramservice.Service{Settings: testTelegramSettings{}, Client: &http.Client{
 		Transport: telegramServerRoundTripper{base: baseURL, transport: http.DefaultTransport},
 		Timeout:   time.Second,
 	}}
 
-	result := telegramService.send("message")
+	result := telegramService.Send("message")
 
 	if requests.Load() != 1 {
 		t.Fatalf("expected one telegram request, got %d", requests.Load())
@@ -360,10 +305,10 @@ func TestNotifyTelegramEventReturnsBeforeSendCompletes(t *testing.T) {
 		return integrationtelegram.Result{Success: true}
 	}, func(string, map[string]any) {})
 	notifier.Backoff = nil
-	replaceDefaultTelegramNotifierForTest(t, notifier)
+	stopNotifierAfterTest(t, notifier)
 
 	start := time.Now()
-	(&TelegramService{}).NotifyTelegramEvent("login_failed", map[string]string{
+	(&telegramservice.Service{Settings: testTelegramSettings{}, Notifier: notifier}).NotifyEvent("login_failed", map[string]string{
 		"ip": "203.0.113.10",
 	})
 	elapsed := time.Since(start)
@@ -399,9 +344,9 @@ func TestNotifyTelegramEventRedactsSensitiveFields(t *testing.T) {
 		return integrationtelegram.Result{Success: true}
 	}, func(string, map[string]any) {})
 	notifier.Backoff = nil
-	replaceDefaultTelegramNotifierForTest(t, notifier)
+	stopNotifierAfterTest(t, notifier)
 
-	(&TelegramService{}).NotifyTelegramEvent("manual_backup", map[string]string{
+	(&telegramservice.Service{Settings: testTelegramSettings{}, Notifier: notifier}).NotifyEvent("manual_backup", map[string]string{
 		"caption":       "Authorization: Bearer secret.jwt.value",
 		"telegramToken": "1234567890:" + strings.Repeat("A", 35),
 	})
@@ -540,7 +485,7 @@ func TestTelegramNotifierDropsOldestAndAuditsOverflow(t *testing.T) {
 	}
 }
 
-func enableTelegramForTest(t *testing.T, settingService *SettingService) {
+func enableTelegramForTest(t *testing.T, settingService *coreservice.SettingService) {
 	t.Helper()
 	if _, err := settingService.GetAllSetting(); err != nil {
 		t.Fatal(err)
@@ -604,20 +549,12 @@ func TestTelegramNotifierStopBeforeStartPreventsStart(t *testing.T) {
 	}
 }
 
-func replaceDefaultTelegramNotifierForTest(t *testing.T, notifier *integrationtelegram.Notifier) {
+func stopNotifierAfterTest(t *testing.T, notifier *integrationtelegram.Notifier) {
 	t.Helper()
-	runtime := DefaultRuntime()
-	runtime.mu.Lock()
-	oldNotifier := runtime.telegramNotifier
-	runtime.telegramNotifier = notifier
-	runtime.mu.Unlock()
 	t.Cleanup(func() {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Second)
 		defer stopCancel()
 		_ = notifier.Stop(stopCtx)
-		runtime.mu.Lock()
-		runtime.telegramNotifier = oldNotifier
-		runtime.mu.Unlock()
 	})
 }
 
