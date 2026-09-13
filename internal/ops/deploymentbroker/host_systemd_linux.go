@@ -21,24 +21,28 @@ import (
 	"time"
 
 	domain "github.com/MalenkiySolovey/solovey-ui/internal/deployment"
+	"github.com/MalenkiySolovey/solovey-ui/internal/ops/executableobject"
 	broker "github.com/MalenkiySolovey/solovey-ui/internal/ops/privilegedbroker"
+	"github.com/MalenkiySolovey/solovey-ui/internal/ops/systemdexec"
 	"golang.org/x/sys/unix"
 )
 
 const (
-	activeUnit     = "/etc/systemd/system/solovey-ui.service"
-	profileRoot    = "/usr/local/lib/solovey-ui/systemd"
-	profileMarker  = "/etc/solovey-ui/deployment-profile"
-	checkpointRoot = "/var/lib/solovey-ui-broker/deployment"
-	maxCheckpoints = 256
-	legacyDBRoot   = "/usr/local/solovey-ui/db"
-	hardenedDBRoot = "/var/lib/solovey-ui/db"
+	activeUnit              = "/etc/systemd/system/solovey-ui.service"
+	profileRoot             = "/usr/local/lib/solovey-ui/systemd"
+	profileMarker           = "/etc/solovey-ui/deployment-profile"
+	checkpointRoot          = "/var/lib/solovey-ui-broker/deployment"
+	maxCheckpoints          = 256
+	maxCheckpointStoreBytes = 64 << 20
+	legacyDBRoot            = "/usr/local/solovey-ui/db"
+	hardenedDBRoot          = "/var/lib/solovey-ui/db"
 )
 
 type Host struct {
-	systemctl      string
-	systemdAnalyze string
-	now            func() time.Time
+	systemctl           *systemdexec.Object
+	systemdAnalyze      *executableobject.Object
+	checkpointAuthority broker.CompletedMutationAuthority
+	now                 func() time.Time
 }
 
 type checkpointV1 struct {
@@ -65,13 +69,18 @@ type checkpointV1 struct {
 	Revision            string           `json:"revision"`
 }
 
-func RegisterHandlers(registry *broker.Registry) error {
-	systemctl, err := fixedBinary("/usr/bin/systemctl", "/bin/systemctl")
+var errFixedRootOwnedExecutableUnavailable = errors.New("fixed root-owned executable is unavailable")
+
+func registerSystemdHandlers(registry *broker.Registry, checkpointAuthority broker.CompletedMutationAuthority) error {
+	if checkpointAuthority == nil {
+		return broker.StartupFailure("deployment", "deployment.checkpoint", "systemd", "authority_unavailable", errors.New("deployment checkpoint recovery authority is required"))
+	}
+	systemctl, err := systemdexec.Open()
 	if err != nil {
-		return err
+		return broker.StartupFailure("deployment", "service.supervision", "systemd", "required_executable_unavailable", err)
 	}
 	systemdAnalyze, _ := fixedBinary("/usr/bin/systemd-analyze", "/bin/systemd-analyze")
-	host := &Host{systemctl: systemctl, systemdAnalyze: systemdAnalyze, now: time.Now}
+	host := &Host{systemctl: systemctl, systemdAnalyze: systemdAnalyze, checkpointAuthority: checkpointAuthority, now: time.Now}
 	definitions := []struct {
 		verb     broker.Verb
 		mutation bool
@@ -80,13 +89,16 @@ func RegisterHandlers(registry *broker.Registry) error {
 		{broker.VerbDeploymentObserve, false, host.observeHandler},
 		{broker.VerbDeploymentDoctor, false, host.doctorHandler},
 		{broker.VerbDeploymentPrepare, true, host.prepareHandler},
+		{broker.VerbDeploymentRelease, true, host.releaseCheckpointHandler},
 		{broker.VerbDeploymentApply, true, host.applyHandler},
 		{broker.VerbDeploymentVerify, true, host.verifyHandler},
 		{broker.VerbDeploymentRollback, true, host.rollbackHandler},
 	}
 	for _, value := range definitions {
-		if err := registry.Register(value.verb, broker.Definition{Role: broker.RolePanel, Mutation: value.mutation, Handler: value.handler}); err != nil {
-			return err
+		lifecycle := completedMutationLifecycle(value.verb)
+		if err := registry.Register(value.verb, broker.Definition{Role: broker.RolePanel, Mutation: value.mutation,
+			RetainResultUntilRelease: lifecycle.RetainUntilRelease, ReleasesRetainedResultVerb: lifecycle.ReleasesVerb, Handler: value.handler}); err != nil {
+			return broker.StartupFailure("deployment", "deployment.lifecycle", "systemd", "handler_registration_failed", err)
 		}
 	}
 	return nil
@@ -146,7 +158,7 @@ func (h *Host) prepareHandler(ctx context.Context, envelope broker.Request, _ br
 	if err != nil || envelope.Expected.Provider != ProviderRevision || envelope.Expected.Configuration != posture.Revision {
 		return nil, broker.Failure(broker.CodeRevision, "deployment posture changed before preparation")
 	}
-	if posture.Profile == request.TargetProfile || posture.Runtime != domain.RuntimeNative {
+	if posture.Profile == request.TargetProfile || posture.Runtime != domain.RuntimeSystemdNative {
 		return nil, broker.Failure(broker.CodeValidation, "deployment profile transition is not supported")
 	}
 	if err := validatePackagedProfile(request.TargetProfile); err != nil {
@@ -163,6 +175,56 @@ func (h *Host) prepareHandler(ctx context.Context, envelope broker.Request, _ br
 		return nil, broker.Failure(broker.CodeInternal, "deployment rollback checkpoint could not be persisted")
 	}
 	return PrepareResultV1{CheckpointRef: checkpoint.Revision, ProviderRevision: ProviderRevision}, nil
+}
+
+func (h *Host) releaseCheckpointHandler(_ context.Context, envelope broker.Request, _ broker.PeerIdentity) (any, error) {
+	var request ReleaseCheckpointRequestV1
+	if broker.DecodePayload(envelope.Payload, &request) != nil || !digest(request.CheckpointRef) {
+		return nil, broker.Failure(broker.CodeInvalidRequest, "deployment checkpoint release identity is invalid")
+	}
+	if err := authoritativePreparedCheckpoint(h.checkpointAuthority, envelope.OperationID, request.CheckpointRef); err != nil {
+		return nil, broker.Failure(broker.CodeFence, "deployment checkpoint release authority differs")
+	}
+	checkpoint, err := readCheckpoint(request.CheckpointRef)
+	if err == nil && (checkpoint.OperationID != envelope.OperationID || checkpoint.Revision != request.CheckpointRef) {
+		return nil, broker.Failure(broker.CodeFence, "deployment checkpoint release authority differs")
+	}
+	if err != nil {
+		path := filepath.Join(checkpointRoot, request.CheckpointRef+".json")
+		if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+			return nil, broker.Failure(broker.CodeFence, "deployment checkpoint release authority differs")
+		}
+		if syncErr := syncAbsentCheckpoint(checkpointRoot); syncErr != nil {
+			return nil, broker.Failure(broker.CodeInternal, "deployment checkpoint absence is not durable")
+		}
+	} else if err := removeCheckpoint(request.CheckpointRef); err != nil {
+		return nil, broker.Failure(broker.CodeInternal, "deployment checkpoint could not be released")
+	}
+	return ReleaseCheckpointResultV1{CheckpointRef: request.CheckpointRef, ProviderRevision: ProviderRevision}, nil
+}
+
+func authoritativePreparedCheckpoint(authority broker.CompletedMutationAuthority, operationID, checkpointRef string) error {
+	if authority == nil || !digest(checkpointRef) {
+		return errors.New("deployment completed prepare authority is unavailable")
+	}
+	response, err := authority.CompletedMutation(operationID, broker.VerbDeploymentPrepare, "deployment-profile")
+	if err != nil || !response.OK || response.PayloadDigest != broker.Digest(response.Payload) {
+		return errors.New("deployment completed prepare authority is unavailable")
+	}
+	var prepared PrepareResultV1
+	if broker.DecodePayload(response.Payload, &prepared) != nil || prepared.ProviderRevision != ProviderRevision || prepared.CheckpointRef != checkpointRef {
+		return errors.New("deployment completed prepare authority differs")
+	}
+	return nil
+}
+
+func syncAbsentCheckpoint(root string) error {
+	if info, err := os.Lstat(root); err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+		return syncDir(root)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return errors.New("deployment checkpoint root is unsafe")
+	}
+	return syncDir(filepath.Dir(root))
 }
 
 func (h *Host) applyHandler(ctx context.Context, envelope broker.Request, _ broker.PeerIdentity) (any, error) {
@@ -289,7 +351,7 @@ func (h *Host) observe(ctx context.Context) (domain.Posture, []byte, error) {
 	properties := parseProperties(show)
 	profile := detectProfile(properties)
 	definition, ok := domain.Lookup(profile)
-	if !ok || definition.Runtime != domain.RuntimeNative {
+	if !ok || definition.Runtime != domain.RuntimeSystemdNative {
 		return domain.Posture{}, nil, errors.New("native deployment profile is unknown")
 	}
 	activeProfile, unit, activeErr := activeSystemdProfile(properties)
@@ -360,7 +422,7 @@ func (h *Host) observe(ctx context.Context) (domain.Posture, []byte, error) {
 		DirectiveCapabilityRevision: directiveRevision, FragmentTrusted: fragmentTrusted, FragmentRevision: fragmentRevision, ExecutableRevision: executableRevision,
 		BrokerSocketRevision: brokerSocketRevision, ObservedAt: now})
 	reasons = uniqueCodes(append(reasons, systemdReasons...))
-	posture := domain.Posture{Schema: domain.SchemaV1, Profile: profile, InstalledProfile: profile, ActiveProfile: activeProfile, Runtime: domain.RuntimeNative,
+	posture := domain.Posture{Schema: domain.SchemaV1, Profile: profile, InstalledProfile: profile, ActiveProfile: activeProfile, Runtime: domain.RuntimeSystemdNative,
 		PanelUID: uid, PanelGID: gid, PanelRoot: uid == 0, BrokerAvailable: brokerAvailable,
 		ServiceRevision: domain.Revision(string(show)), DataRevision: dataRevision, HardeningRevision: domain.Revision(string(unit)),
 		Systemd: &systemdFacts, ObservedAt: now.Unix(), ExpiresAt: now.Add(2 * time.Minute).Unix(), Reasons: reasons}
@@ -381,7 +443,7 @@ func installedMarkerProfile() (domain.ProfileID, bool) {
 	}
 	profile := domain.ProfileID(strings.TrimSpace(string(data)))
 	definition, ok := domain.Lookup(profile)
-	return profile, ok && definition.Runtime == domain.RuntimeNative
+	return profile, ok && definition.Runtime == domain.RuntimeSystemdNative
 }
 
 func activeSystemdProfile(properties map[string]string) (domain.ProfileID, []byte, error) {
@@ -415,9 +477,14 @@ func activeSystemdProfile(properties map[string]string) (domain.ProfileID, []byt
 }
 
 func (h *Host) run(ctx context.Context, args ...string) ([]byte, error) {
+	if h == nil || h.systemctl == nil || h.systemctl.File() == nil || h.systemctl.Revalidate() != nil {
+		return nil, errors.New("systemd control executable object is unavailable")
+	}
 	bounded, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	command := exec.CommandContext(bounded, h.systemctl, args...)
+	command := exec.CommandContext(bounded, h.systemctl.ExecPath(0), args...)
+	command.Args[0] = h.systemctl.Label()
+	command.ExtraFiles = []*os.File{h.systemctl.File()}
 	command.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
 	var buffer limitBuffer
 	command.Stdout, command.Stderr = &buffer, &buffer
@@ -429,11 +496,11 @@ func (h *Host) run(ctx context.Context, args ...string) ([]byte, error) {
 }
 
 func (h *Host) directiveCapability(ctx context.Context, unitPath, versionOutput string) (domain.Availability, string) {
-	if h == nil || h.systemdAnalyze == "" || unitPath != activeUnit && !knownProfilePath(unitPath) {
+	if h == nil || h.systemdAnalyze == nil || unitPath != activeUnit && !knownProfilePath(unitPath) {
 		return domain.Unknown, domain.Revision("systemd-analyze-unavailable")
 	}
 	unit, _, unitErr := secureRootFile(unitPath, 128<<10)
-	analyzerRevision, analyzerErr := secureExecutableRevision(h.systemdAnalyze)
+	analyzerRevision, analyzerErr := h.systemdAnalyze.Identity().Digest, h.systemdAnalyze.Revalidate()
 	if unitErr != nil || analyzerErr != nil {
 		return domain.Unavailable, domain.Revision(struct {
 			Unit     string
@@ -453,7 +520,9 @@ func (h *Host) directiveCapability(ctx context.Context, unitPath, versionOutput 
 	defer cancel()
 	supported := false
 	if versionOK && version >= 249 {
-		command := exec.CommandContext(bounded, h.systemdAnalyze, "verify", "--man=no", "--recursive-errors=yes", unitPath)
+		command := exec.CommandContext(bounded, h.systemdAnalyze.ExecPath(0), "verify", "--man=no", "--recursive-errors=yes", unitPath)
+		command.Args[0] = h.systemdAnalyze.Label()
+		command.ExtraFiles = []*os.File{h.systemdAnalyze.File()}
 		command.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
 		var buffer limitBuffer
 		command.Stdout, command.Stderr = &buffer, &buffer
@@ -537,7 +606,7 @@ func validatePackagedProfile(profile domain.ProfileID) error {
 func detectProfile(properties map[string]string) domain.ProfileID {
 	if data, _, err := secureRootFile(profileMarker, 128); err == nil {
 		value := domain.ProfileID(strings.TrimSpace(string(data)))
-		if profile, ok := domain.Lookup(value); ok && profile.Runtime == domain.RuntimeNative {
+		if profile, ok := domain.Lookup(value); ok && profile.Runtime == domain.RuntimeSystemdNative {
 			return value
 		}
 	}
@@ -785,28 +854,116 @@ func captureHardenedRoot(checkpoint *checkpointV1) error {
 }
 
 func writeCheckpoint(checkpoint checkpointV1) error {
+	return writeCheckpointAt(checkpointRoot, checkpoint)
+}
+
+func writeCheckpointAt(root string, checkpoint checkpointV1) error {
 	if checkpoint.Revision != checkpointRevision(checkpoint) {
 		return errors.New("deployment checkpoint revision differs")
 	}
-	if err := ensureRootDirectory(checkpointRoot, 0o700); err != nil {
+	if err := ensureRootDirectory(root, 0o700); err != nil {
 		return err
-	}
-	entries, err := os.ReadDir(checkpointRoot)
-	if err != nil || len(entries) >= maxCheckpoints {
-		return errors.New("deployment checkpoint retention bound requires operator recovery")
 	}
 	data, err := json.Marshal(checkpoint)
 	if err != nil || len(data) > 256<<10 {
 		return errors.New("deployment checkpoint is too large")
 	}
-	return atomicWrite(filepath.Join(checkpointRoot, checkpoint.Revision+".json"), data, 0o600, 0, 0)
+	if existing, readErr := readCheckpointAt(root, checkpoint.Revision); readErr == nil {
+		if existing.Revision == checkpoint.Revision && existing.OperationID == checkpoint.OperationID {
+			return nil
+		}
+		return errors.New("deployment checkpoint identity conflicts")
+	} else if _, statErr := os.Lstat(filepath.Join(root, checkpoint.Revision+".json")); !errors.Is(statErr, os.ErrNotExist) {
+		return errors.New("deployment checkpoint path is unsafe")
+	}
+	if err := cleanupCheckpointTemporaries(root); err != nil {
+		return err
+	}
+	count, bytes, err := checkpointStoreUsage(root)
+	if err != nil || count >= maxCheckpoints || bytes+int64(len(data)) > maxCheckpointStoreBytes {
+		return errors.New("deployment checkpoint retention bound requires operator recovery")
+	}
+	return atomicWrite(filepath.Join(root, checkpoint.Revision+".json"), data, 0o600, 0, 0)
+}
+
+func removeCheckpoint(revision string) error {
+	return removeCheckpointAt(checkpointRoot, revision)
+}
+
+func removeCheckpointAt(root, revision string) error {
+	if !digest(revision) {
+		return errors.New("deployment checkpoint reference is invalid")
+	}
+	path := filepath.Join(root, revision+".json")
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	return syncDir(root)
+}
+
+func cleanupCheckpointTemporaries(root string) error {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	removed := false
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), ".solovey-deployment-") {
+			continue
+		}
+		info, err := entry.Info()
+		stat, ok := itemSys(info)
+		if err != nil || entry.IsDir() || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !ok || stat.Uid != 0 || stat.Gid != 0 || stat.Nlink != 1 ||
+			info.Size() < 0 || info.Size() > 256<<10 || info.Mode().Perm()&0o022 != 0 {
+			return errors.New("deployment checkpoint temporary is unsafe")
+		}
+		if err := os.Remove(filepath.Join(root, entry.Name())); err != nil {
+			return err
+		}
+		removed = true
+	}
+	if removed {
+		return syncDir(root)
+	}
+	return nil
+}
+
+func checkpointStoreUsage(root string) (int, int64, error) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return 0, 0, err
+	}
+	count, bytes := 0, int64(0)
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".solovey-deployment-") {
+			return 0, 0, errors.New("deployment checkpoint temporary cleanup is incomplete")
+		}
+		revision := strings.TrimSuffix(name, ".json")
+		if revision == name || !digest(revision) || entry.IsDir() {
+			return 0, 0, errors.New("deployment checkpoint store contains an unknown entry")
+		}
+		info, err := entry.Info()
+		stat, ok := itemSys(info)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !ok || stat.Uid != 0 || stat.Gid != 0 || stat.Nlink != 1 ||
+			info.Size() < 0 || info.Size() > 256<<10 || info.Mode().Perm()&0o022 != 0 {
+			return 0, 0, errors.New("deployment checkpoint store entry is unsafe")
+		}
+		count++
+		bytes += info.Size()
+	}
+	return count, bytes, nil
 }
 
 func readCheckpoint(revision string) (checkpointV1, error) {
+	return readCheckpointAt(checkpointRoot, revision)
+}
+
+func readCheckpointAt(root, revision string) (checkpointV1, error) {
 	if !digest(revision) {
 		return checkpointV1{}, errors.New("deployment checkpoint reference is invalid")
 	}
-	data, _, err := secureRootFile(filepath.Join(checkpointRoot, revision+".json"), 256<<10)
+	data, _, err := secureRootFile(filepath.Join(root, revision+".json"), 256<<10)
 	if err != nil {
 		return checkpointV1{}, err
 	}
@@ -831,13 +988,7 @@ func selectProfile(profile domain.ProfileID) error {
 	if err := validatePackagedProfile(profile); err != nil {
 		return err
 	}
-	temporary := activeUnit + ".solovey-new"
-	_ = os.Remove(temporary)
-	if err := os.Symlink(path, temporary); err != nil {
-		return err
-	}
-	if err := os.Rename(temporary, activeUnit); err != nil {
-		_ = os.Remove(temporary)
+	if err := replaceSymlinkDurably(productionDirectoryEntryOps, activeUnit, path, ".solovey-new", false, 0, 0); err != nil {
 		return err
 	}
 	return atomicWrite(profileMarker, []byte(profile+"\n"), 0o644, 0, 0)
@@ -845,17 +996,8 @@ func selectProfile(profile domain.ProfileID) error {
 
 func restoreCheckpoint(checkpoint checkpointV1) error {
 	if checkpoint.OriginalUnitTarget != "" {
-		temporary := activeUnit + ".solovey-rollback"
-		_ = os.Remove(temporary)
-		if err := os.Symlink(checkpoint.OriginalUnitTarget, temporary); err != nil {
-			return err
-		}
-		if err := os.Lchown(temporary, int(checkpoint.OriginalUnitUID), int(checkpoint.OriginalUnitGID)); err != nil {
-			_ = os.Remove(temporary)
-			return err
-		}
-		if err := os.Rename(temporary, activeUnit); err != nil {
-			_ = os.Remove(temporary)
+		if err := replaceSymlinkDurably(productionDirectoryEntryOps, activeUnit, checkpoint.OriginalUnitTarget, ".solovey-rollback", true,
+			int(checkpoint.OriginalUnitUID), int(checkpoint.OriginalUnitGID)); err != nil {
 			return err
 		}
 	} else if len(checkpoint.OriginalUnit) != 0 {
@@ -868,14 +1010,67 @@ func restoreCheckpoint(checkpoint checkpointV1) error {
 	if checkpoint.MarkerPresent {
 		return atomicWrite(profileMarker, checkpoint.OriginalMarker, os.FileMode(checkpoint.OriginalMarkerMode), int(checkpoint.OriginalMarkerUID), int(checkpoint.OriginalMarkerGID))
 	}
-	info, err := os.Lstat(profileMarker)
+	return removeRegularEntryDurably(productionDirectoryEntryOps, profileMarker)
+}
+
+type deploymentDirectoryEntryOps struct {
+	lstat   func(string) (os.FileInfo, error)
+	remove  func(string) error
+	symlink func(string, string) error
+	lchown  func(string, int, int) error
+	rename  func(string, string) error
+	syncDir func(string) error
+}
+
+var productionDirectoryEntryOps = deploymentDirectoryEntryOps{
+	lstat: os.Lstat, remove: os.Remove, symlink: os.Symlink, lchown: os.Lchown, rename: os.Rename, syncDir: syncDir,
+}
+
+func replaceSymlinkDurably(ops deploymentDirectoryEntryOps, active, target, temporarySuffix string, setOwner bool, uid, gid int) error {
+	if ops.lstat == nil || ops.remove == nil || ops.symlink == nil || ops.lchown == nil || ops.rename == nil || ops.syncDir == nil ||
+		!filepath.IsAbs(active) || !filepath.IsAbs(target) || temporarySuffix == "" {
+		return errors.New("deployment symlink publication contract is unavailable")
+	}
+	temporary := active + temporarySuffix
+	if err := ops.remove(temporary); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := ops.symlink(target, temporary); err != nil {
+		return err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = ops.remove(temporary)
+		}
+	}()
+	if setOwner {
+		if err := ops.lchown(temporary, uid, gid); err != nil {
+			return err
+		}
+	}
+	if err := ops.rename(temporary, active); err != nil {
+		return err
+	}
+	ok = true
+	return ops.syncDir(filepath.Dir(active))
+}
+
+func removeRegularEntryDurably(ops deploymentDirectoryEntryOps, path string) error {
+	if ops.lstat == nil || ops.remove == nil || ops.syncDir == nil || !filepath.IsAbs(path) {
+		return errors.New("deployment entry removal contract is unavailable")
+	}
+	info, err := ops.lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return ops.syncDir(filepath.Dir(path))
 	}
 	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
 		return errors.New("deployment marker rollback target is unsafe")
 	}
-	return os.Remove(profileMarker)
+	if err := ops.remove(path); err != nil {
+		return err
+	}
+	return ops.syncDir(filepath.Dir(path))
 }
 
 func checkpointAuthorityMatches(checkpoint checkpointV1) error {
@@ -1005,11 +1200,7 @@ func migrateLegacyData(checkpoint checkpointV1) error {
 		if _, statErr := os.Lstat(hardenedDBRoot); !errors.Is(statErr, os.ErrNotExist) {
 			return errors.New("hardened database root appeared after checkpoint")
 		}
-		if err := os.Mkdir(hardenedDBRoot, 0o700); err != nil {
-			return err
-		}
-		if err := os.Chown(hardenedDBRoot, uid, gid); err != nil {
-			_ = os.Remove(hardenedDBRoot)
+		if err := createOwnedDirectoryDurably(productionDirectoryCreationOps, hardenedDBRoot, 0o700, uid, gid); err != nil {
 			return err
 		}
 	}
@@ -1017,34 +1208,124 @@ func migrateLegacyData(checkpoint checkpointV1) error {
 	if err != nil || len(targetEntries) != 0 {
 		return errors.New("hardened database root is not empty")
 	}
-	entries, err := os.ReadDir(legacyDBRoot)
-	if err != nil || len(entries) > 64 {
-		return errors.New("legacy database directory is unavailable")
-	}
-	available := make(map[string]os.DirEntry, len(entries))
-	for _, entry := range entries {
-		available[entry.Name()] = entry
-	}
-	if main, ok := available["solovey-ui.db"]; !ok || main.IsDir() {
-		return errors.New("legacy primary database is unavailable")
-	}
-	for _, name := range []string{"solovey-ui.db", "solovey-ui.db-wal", "solovey-ui.db-shm"} {
-		entry, ok := available[name]
-		if !ok {
-			continue
-		}
-		if entry.IsDir() {
-			return errors.New("legacy database entry is unsafe")
-		}
-		if err := copyRegular(filepath.Join(legacyDBRoot, name), filepath.Join(hardenedDBRoot, name), 0o600, uid, gid); err != nil {
-			return err
-		}
+	if err := copyStoppedSQLiteGeneration(legacyDBRoot, hardenedDBRoot, uid, gid); err != nil {
+		return err
 	}
 	marker := filepath.Join(hardenedDBRoot, ".solovey-migration-"+checkpoint.Revision)
 	if err := atomicWrite(marker, []byte(checkpoint.Revision+"\n"), 0o400, 0, 0); err != nil {
 		return err
 	}
 	return syncDir(hardenedDBRoot)
+}
+
+type deploymentDirectoryCreationOps struct {
+	mkdir   func(string, os.FileMode) error
+	chown   func(string, int, int) error
+	chmod   func(string, os.FileMode) error
+	remove  func(string) error
+	syncDir func(string) error
+}
+
+var productionDirectoryCreationOps = deploymentDirectoryCreationOps{
+	mkdir: os.Mkdir, chown: os.Chown, chmod: os.Chmod, remove: os.Remove, syncDir: syncDir,
+}
+
+func createOwnedDirectoryDurably(ops deploymentDirectoryCreationOps, path string, mode os.FileMode, uid, gid int) error {
+	if ops.mkdir == nil || ops.chown == nil || ops.chmod == nil || ops.remove == nil || ops.syncDir == nil || !filepath.IsAbs(path) {
+		return errors.New("deployment directory creation contract is unavailable")
+	}
+	if err := ops.mkdir(path, mode); err != nil {
+		return err
+	}
+	cleanup := func(cause error) error {
+		removeErr := ops.remove(path)
+		syncErr := ops.syncDir(filepath.Dir(path))
+		return errors.Join(cause, removeErr, syncErr)
+	}
+	if err := ops.chown(path, uid, gid); err != nil {
+		return cleanup(err)
+	}
+	if err := ops.chmod(path, mode); err != nil {
+		return cleanup(err)
+	}
+	return ops.syncDir(filepath.Dir(path))
+}
+
+type stoppedSQLiteFile struct {
+	Name                      string
+	Device, Inode             uint64
+	Size, MTimeSec, MTimeNSec int64
+	CTimeSec, CTimeNSec       int64
+	UID, GID, Mode, LinkCount uint32
+}
+
+func copyStoppedSQLiteGeneration(sourceRoot, targetRoot string, uid, gid int) error {
+	return copyStoppedSQLiteGenerationWithCopy(sourceRoot, targetRoot, func(source, target string) error {
+		return copyRegular(source, target, 0o600, uid, gid)
+	})
+}
+
+func copyStoppedSQLiteGenerationWithCopy(sourceRoot, targetRoot string, copyFile func(string, string) error) error {
+	if copyFile == nil {
+		return errors.New("legacy SQLite copy contract is unavailable")
+	}
+	before, err := snapshotStoppedSQLiteGeneration(sourceRoot)
+	if err != nil {
+		return err
+	}
+	for _, file := range before {
+		if err := copyFile(filepath.Join(sourceRoot, file.Name), filepath.Join(targetRoot, file.Name)); err != nil {
+			return err
+		}
+	}
+	after, err := snapshotStoppedSQLiteGeneration(sourceRoot)
+	if err != nil || !sameStoppedSQLiteGeneration(before, after) {
+		return errors.New("legacy SQLite generation changed while copying")
+	}
+	return nil
+}
+
+func snapshotStoppedSQLiteGeneration(root string) ([]stoppedSQLiteFile, error) {
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) > 64 {
+		return nil, errors.New("legacy database directory is unavailable")
+	}
+	available := make(map[string]os.DirEntry, len(entries))
+	for _, entry := range entries {
+		available[entry.Name()] = entry
+	}
+	if main, ok := available["solovey-ui.db"]; !ok || main.IsDir() {
+		return nil, errors.New("legacy primary database is unavailable")
+	}
+	result := make([]stoppedSQLiteFile, 0, 3)
+	for _, name := range []string{"solovey-ui.db", "solovey-ui.db-wal", "solovey-ui.db-shm"} {
+		entry, ok := available[name]
+		if !ok {
+			continue
+		}
+		info, err := entry.Info()
+		stat, statOK := itemSys(info)
+		if err != nil || entry.IsDir() || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !statOK || stat.Uid != 0 ||
+			stat.Nlink != 1 || stat.Size < 0 || stat.Size > 4<<30 {
+			return nil, errors.New("legacy database entry is unsafe")
+		}
+		result = append(result, stoppedSQLiteFile{Name: name, Device: uint64(stat.Dev), Inode: stat.Ino, Size: stat.Size,
+			MTimeSec: int64(stat.Mtim.Sec), MTimeNSec: int64(stat.Mtim.Nsec), CTimeSec: int64(stat.Ctim.Sec), CTimeNSec: int64(stat.Ctim.Nsec),
+			UID: stat.Uid, GID: stat.Gid, Mode: stat.Mode, LinkCount: uint32(stat.Nlink)})
+	}
+	return result, nil
+}
+
+func sameStoppedSQLiteGeneration(left, right []stoppedSQLiteFile) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index] != right[index] {
+			return false
+		}
+	}
+	return true
 }
 
 func restoreMigratedData(checkpoint checkpointV1) error {
@@ -1129,6 +1410,28 @@ func itemSys(info os.FileInfo) (*syscall.Stat_t, bool) {
 }
 
 func copyRegular(source, target string, mode os.FileMode, uid, gid int) error {
+	return copyRegularWithOps(productionDeploymentCopyOps, source, target, mode, uid, gid)
+}
+
+type deploymentCopyOps struct {
+	createTemp func(string, string) (deploymentAtomicFile, error)
+	copy       func(io.Writer, io.Reader) (int64, error)
+	remove     func(string) error
+	rename     func(string, string) error
+	syncDir    func(string) error
+}
+
+var productionDeploymentCopyOps = deploymentCopyOps{
+	createTemp: func(directory, pattern string) (deploymentAtomicFile, error) {
+		return os.CreateTemp(directory, pattern)
+	},
+	copy: io.Copy, remove: os.Remove, rename: os.Rename, syncDir: syncDir,
+}
+
+func copyRegularWithOps(ops deploymentCopyOps, source, target string, mode os.FileMode, uid, gid int) error {
+	if ops.createTemp == nil || ops.copy == nil || ops.remove == nil || ops.rename == nil || ops.syncDir == nil {
+		return errors.New("legacy SQLite copy contract is unavailable")
+	}
 	fd, err := unix.Open(source, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
@@ -1144,7 +1447,7 @@ func copyRegular(source, target string, mode os.FileMode, uid, gid int) error {
 		return errors.New("legacy database file is unsafe")
 	}
 	directory := filepath.Dir(target)
-	temporary, err := os.CreateTemp(directory, ".solovey-db-migration-")
+	temporary, err := ops.createTemp(directory, ".solovey-db-migration-")
 	if err != nil {
 		return err
 	}
@@ -1153,7 +1456,7 @@ func copyRegular(source, target string, mode os.FileMode, uid, gid int) error {
 	defer func() {
 		_ = temporary.Close()
 		if !cleanupOK {
-			_ = os.Remove(name)
+			_ = ops.remove(name)
 		}
 	}()
 	if err := temporary.Chmod(mode); err != nil {
@@ -1162,7 +1465,7 @@ func copyRegular(source, target string, mode os.FileMode, uid, gid int) error {
 	if err := temporary.Chown(uid, gid); err != nil {
 		return err
 	}
-	written, err := io.Copy(temporary, io.LimitReader(input, before.Size+1))
+	written, err := ops.copy(temporary, io.LimitReader(input, before.Size+1))
 	var after unix.Stat_t
 	statErr := unix.Fstat(fd, &after)
 	if err != nil || written != before.Size || statErr != nil || before.Dev != after.Dev || before.Ino != after.Ino || before.Size != after.Size || before.Mtim != after.Mtim || before.Ctim != after.Ctim {
@@ -1174,11 +1477,11 @@ func copyRegular(source, target string, mode os.FileMode, uid, gid int) error {
 	if err := temporary.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(name, target); err != nil {
+	if err := ops.rename(name, target); err != nil {
 		return err
 	}
 	cleanupOK = true
-	return syncDir(directory)
+	return ops.syncDir(directory)
 }
 
 func secureRootFile(path string, limit int64) ([]byte, os.FileInfo, error) {
@@ -1212,13 +1515,45 @@ func secureRootFile(path string, limit int64) ([]byte, os.FileInfo, error) {
 	return data, info, nil
 }
 
+type deploymentAtomicFile interface {
+	Name() string
+	Chmod(os.FileMode) error
+	Chown(int, int) error
+	Write([]byte) (int, error)
+	Sync() error
+	Close() error
+}
+
+type deploymentAtomicOps struct {
+	createTemp func(string, string) (deploymentAtomicFile, error)
+	remove     func(string) error
+	rename     func(string, string) error
+	syncDir    func(string) error
+}
+
+var productionDeploymentAtomicOps = deploymentAtomicOps{
+	createTemp: func(directory, pattern string) (deploymentAtomicFile, error) {
+		return os.CreateTemp(directory, pattern)
+	},
+	remove:  os.Remove,
+	rename:  os.Rename,
+	syncDir: syncDir,
+}
+
 func atomicWrite(path string, data []byte, mode os.FileMode, uid, gid int) error {
+	return atomicWriteWithOps(productionDeploymentAtomicOps, path, data, mode, uid, gid)
+}
+
+func atomicWriteWithOps(ops deploymentAtomicOps, path string, data []byte, mode os.FileMode, uid, gid int) error {
+	if ops.createTemp == nil || ops.remove == nil || ops.rename == nil || ops.syncDir == nil {
+		return errors.New("deployment atomic filesystem contract is unavailable")
+	}
 	directory := filepath.Dir(path)
 	info, err := os.Lstat(directory)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return errors.New("deployment write directory is unsafe")
 	}
-	temporary, err := os.CreateTemp(directory, ".solovey-deployment-")
+	temporary, err := ops.createTemp(directory, ".solovey-deployment-")
 	if err != nil {
 		return err
 	}
@@ -1227,7 +1562,7 @@ func atomicWrite(path string, data []byte, mode os.FileMode, uid, gid int) error
 	defer func() {
 		_ = temporary.Close()
 		if !ok {
-			_ = os.Remove(name)
+			_ = ops.remove(name)
 		}
 	}()
 	if err := temporary.Chmod(mode); err != nil {
@@ -1245,14 +1580,21 @@ func atomicWrite(path string, data []byte, mode os.FileMode, uid, gid int) error
 	if err := temporary.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(name, path); err != nil {
+	if err := ops.rename(name, path); err != nil {
 		return err
 	}
 	ok = true
-	return syncDir(directory)
+	return ops.syncDir(directory)
 }
 
 func ensureRootDirectory(path string, mode os.FileMode) error {
+	return ensureRootDirectoryWithSync(path, mode, syncDir)
+}
+
+func ensureRootDirectoryWithSync(path string, mode os.FileMode, synchronize func(string) error) error {
+	if synchronize == nil {
+		return errors.New("deployment root durability barrier is unavailable")
+	}
 	if err := os.Mkdir(path, mode); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
@@ -1264,7 +1606,10 @@ func ensureRootDirectory(path string, mode os.FileMode) error {
 	if !ok || stat.Uid != 0 || stat.Gid != 0 {
 		return errors.New("deployment root directory is not root-owned")
 	}
-	return nil
+	// Sync the containing directory on every admission. This covers both the
+	// first mkdir and a prior attempt whose parent sync failed before success
+	// could be reported.
+	return synchronize(filepath.Dir(path))
 }
 
 func syncDir(path string) error {
@@ -1276,15 +1621,18 @@ func syncDir(path string) error {
 	return directory.Sync()
 }
 
-func fixedBinary(paths ...string) (string, error) {
+func fixedBinary(paths ...string) (*executableobject.Object, error) {
 	for _, path := range paths {
-		info, err := os.Lstat(path)
-		stat, ok := itemSys(info)
-		if err == nil && info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 && info.Mode().Perm()&0o022 == 0 && ok && stat.Uid == 0 {
-			return path, nil
+		object, err := executableobject.Open(path, executableobject.Policy{
+			MaxBytes: 256 << 20, RequireRegular: true, RequireExecutable: true,
+			RequireRootOwner: true, ForbiddenMode: 0o022,
+			RequireTrustedAncestry: true, AncestryOwner: 0, AncestryForbiddenMode: 0o022,
+		})
+		if err == nil {
+			return object, nil
 		}
 	}
-	return "", errors.New("fixed root-owned executable is unavailable")
+	return nil, errFixedRootOwnedExecutableUnavailable
 }
 
 func digest(value string) bool {
