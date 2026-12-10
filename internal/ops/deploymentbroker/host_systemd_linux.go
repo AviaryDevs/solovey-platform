@@ -21,9 +21,9 @@ import (
 	"time"
 
 	domain "github.com/AviaryDevs/solovey-ui/internal/deployment"
-	"github.com/AviaryDevs/solovey-ui/internal/ops/executableobject"
+	"github.com/AviaryDevs/solovey-platform/executableobject"
 	broker "github.com/AviaryDevs/solovey-ui/internal/ops/privilegedbroker"
-	"github.com/AviaryDevs/solovey-ui/internal/ops/systemdexec"
+	"github.com/AviaryDevs/solovey-platform/systemdexec"
 	"golang.org/x/sys/unix"
 )
 

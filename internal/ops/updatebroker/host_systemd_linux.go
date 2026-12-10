@@ -21,7 +21,7 @@ import (
 	"time"
 
 	"github.com/AviaryDevs/solovey-ui/componenthost/deploymentidentity"
-	"github.com/AviaryDevs/solovey-ui/internal/ops/executableobject"
+	"github.com/AviaryDevs/solovey-platform/executableobject"
 	broker "github.com/AviaryDevs/solovey-ui/internal/ops/privilegedbroker"
 	"github.com/AviaryDevs/solovey-ui/internal/release"
 )
