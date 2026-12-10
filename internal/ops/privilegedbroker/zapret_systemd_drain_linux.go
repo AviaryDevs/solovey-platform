@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"syscall"
 
-	"github.com/AviaryDevs/solovey-ui/internal/ops/processevidence"
+	"github.com/AviaryDevs/solovey-platform/processevidence"
 	"github.com/AviaryDevs/solovey-ui/network/planner"
 	"github.com/mdlayher/netlink"
 	"github.com/mdlayher/socket"

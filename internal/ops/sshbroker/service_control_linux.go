@@ -15,9 +15,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/AviaryDevs/solovey-ui/internal/ops/executableobject"
-	"github.com/AviaryDevs/solovey-ui/internal/ops/procdexec"
-	"github.com/AviaryDevs/solovey-ui/internal/ops/systemdexec"
+	"github.com/AviaryDevs/solovey-platform/executableobject"
+	"github.com/AviaryDevs/solovey-platform/procdexec"
+	"github.com/AviaryDevs/solovey-platform/systemdexec"
 	domain "github.com/AviaryDevs/solovey-ui/internal/sshmanagement"
 )
 

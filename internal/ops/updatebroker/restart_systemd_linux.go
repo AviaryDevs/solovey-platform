@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/AviaryDevs/solovey-ui/internal/ops/systemdexec"
+	"github.com/AviaryDevs/solovey-platform/systemdexec"
 )
 
 const (
