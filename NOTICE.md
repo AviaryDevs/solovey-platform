@@ -12,6 +12,11 @@ from the Panel's `network/planner` and `network/nftables` at the same commit.
 This module uses the canonical listener evidence and network identities from
 Solovey Host.
 
+`brokertransport` and its Linux socket tests originated in Solovey UI's
+`internal/ops/privilegedbroker` at the same baseline. Its reader observes
+credentials and frames; the consumer still provides the wire decoder and
+retains operation policy, attestation, dispatch, and diagnostic retention.
+
 The import merge includes the scoped source history as an ancestor, without
 rewriting any published Platform commit or tag. Use `git log --full-history
 -- <path>` to inspect it. Historical commits retain authors and dates and carry

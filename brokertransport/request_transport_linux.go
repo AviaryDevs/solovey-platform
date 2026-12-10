@@ -1,6 +1,8 @@
 //go:build linux
 
-package privilegedbroker
+// Package brokertransport receives credential-bound frames from Linux Unix
+// sockets. It neither authorizes a peer nor dispatches an operation.
+package brokertransport
 
 import (
 	"encoding/binary"
@@ -10,7 +12,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func preparePeerListener(listener *net.UnixListener) error {
+// WriterCredentials describe the kernel-observed writer, not its authority.
+type WriterCredentials struct {
+	PID int
+	UID uint32
+	GID uint32
+}
+
+// PrepareListener requests credentials before messages can be queued.
+func PrepareListener(listener *net.UnixListener) error {
 	if listener == nil {
 		return errors.New("broker listener is unavailable")
 	}
@@ -27,7 +37,8 @@ func preparePeerListener(listener *net.UnixListener) error {
 	return optionErr
 }
 
-func preparePeerConnection(connection *net.UnixConn) error {
+// PrepareConnection requests credentials on the accepted connection.
+func PrepareConnection(connection *net.UnixConn) error {
 	if connection == nil {
 		return errors.New("broker connection is unavailable")
 	}
@@ -44,8 +55,10 @@ func preparePeerConnection(connection *net.UnixConn) error {
 	return optionErr
 }
 
-func readPeerRequest(connection *net.UnixConn, target *Request, limit int) (WriterCredentials, error) {
-	if connection == nil || target == nil || limit <= 0 {
+// ReadFrame receives one bounded frame from a single kernel-observed writer,
+// then passes only its payload to the consumer's existing strict decoder.
+func ReadFrame(connection *net.UnixConn, limit int, decode func([]byte) error) (WriterCredentials, error) {
+	if connection == nil || decode == nil || limit <= 0 {
 		return WriterCredentials{}, requestReadFailure(receiveTargetInvalid, nil)
 	}
 	raw, err := connection.SyscallConn()
@@ -74,7 +87,7 @@ func readPeerRequest(connection *net.UnixConn, target *Request, limit int) (Writ
 				receiveErr = requestReadFailure(receiveFailed, recvErr)
 				return true
 			}
-			credentials, credentialErr := receivedRequestCredentials(n, flags, oob[:oobn], len(frame) > 0)
+			credentials, credentialErr := receivedCredentials(n, flags, oob[:oobn], len(frame) > 0)
 			if credentialErr != nil {
 				receiveErr = credentialErr
 				return true
@@ -113,13 +126,20 @@ func readPeerRequest(connection *net.UnixConn, target *Request, limit int) (Writ
 	if writer.PID <= 1 || len(frame) != expected {
 		return WriterCredentials{}, requestReadFailure(credentialsMissing, nil)
 	}
-	if err := decodeStrict(frame[4:], target); err != nil {
+	if err := decode(frame[4:]); err != nil {
 		return WriterCredentials{}, requestReadFailure(frameDecodeInvalid, err)
 	}
 	return writer, nil
 }
 
-func receivedRequestCredentials(n, flags int, oob []byte, partial bool) (WriterCredentials, error) {
+// DatagramCredentials reads credentials for an already received single
+// message. It closes and rejects delivered file descriptors, including when
+// recvmsg reported truncated ancillary data.
+func DatagramCredentials(n, flags int, oob []byte) (WriterCredentials, error) {
+	return receivedCredentials(n, flags, oob, false)
+}
+
+func receivedCredentials(n, flags int, oob []byte, partial bool) (WriterCredentials, error) {
 	// recvmsg may install the descriptors that fit even when MSG_CTRUNC is
 	// set. Consume and close all delivered SCM_RIGHTS before any rejection.
 	writer, err := credentialsFromControl(oob)

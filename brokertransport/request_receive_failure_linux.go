@@ -1,6 +1,6 @@
 //go:build linux
 
-package privilegedbroker
+package brokertransport
 
 import (
 	"errors"
