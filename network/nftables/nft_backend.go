@@ -18,7 +18,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/AviaryDevs/solovey-ui/internal/ops/executableobject"
+	"github.com/AviaryDevs/solovey-platform/executableobject"
 	networkplan "github.com/AviaryDevs/solovey-ui/network/planner"
 )
 
