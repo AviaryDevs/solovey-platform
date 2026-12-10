@@ -20,10 +20,10 @@ import (
 	"syscall"
 	"time"
 
-	domain "github.com/AviaryDevs/solovey-ui/internal/deployment"
 	"github.com/AviaryDevs/solovey-platform/executableobject"
-	broker "github.com/AviaryDevs/solovey-ui/internal/ops/privilegedbroker"
 	"github.com/AviaryDevs/solovey-platform/systemdexec"
+	domain "github.com/AviaryDevs/solovey-ui/internal/deployment"
+	broker "github.com/AviaryDevs/solovey-ui/internal/ops/privilegedbroker"
 	"golang.org/x/sys/unix"
 )
 
