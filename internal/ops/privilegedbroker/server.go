@@ -579,7 +579,7 @@ func sanitizeHandlerDiagnostic(value string) string {
 
 func ownerDomain(verb Verb) string {
 	switch sanitizeAuditVerb(verb) {
-	case auditZapretSocket, VerbZapretAcquire, VerbZapretRelease, VerbZapretValidate, VerbZapretObserve:
+	case auditZapretSocket, VerbZapretAcquire, VerbZapretRelease, VerbZapretValidate, VerbZapretObserve, VerbZapretConfirm:
 		return "zapret"
 	case VerbSSHObserve, VerbSSHPrepare, VerbSSHStage, VerbSSHRecoverStage, VerbSSHReleaseStage, VerbSSHValidate, VerbSSHReload, VerbSSHArm, VerbSSHRestore, VerbSSHInspect, VerbSSHVerify, VerbSSHProof:
 		return "ssh"
