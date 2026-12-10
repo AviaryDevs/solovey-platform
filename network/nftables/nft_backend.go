@@ -19,7 +19,7 @@ import (
 	"time"
 
 	"github.com/AviaryDevs/solovey-platform/executableobject"
-	networkplan "github.com/AviaryDevs/solovey-ui/network/planner"
+	networkplan "github.com/AviaryDevs/solovey-runtime/network/planner"
 )
 
 const managedTable = networkplan.ProtectionTableCLI

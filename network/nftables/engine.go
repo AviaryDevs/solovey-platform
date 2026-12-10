@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	networkplan "github.com/AviaryDevs/solovey-ui/network/planner"
+	networkplan "github.com/AviaryDevs/solovey-runtime/network/planner"
 )
 
 // Engine is invoked only behind the existing authenticated typed broker. It

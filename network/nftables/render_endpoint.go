@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
+	networkplan "github.com/AviaryDevs/solovey-runtime/network/planner"
 	hostresources "github.com/AviaryDevs/solovey-ui/componenthost/resources"
-	networkplan "github.com/AviaryDevs/solovey-ui/network/planner"
 )
 
 type nftTimedElement struct {
