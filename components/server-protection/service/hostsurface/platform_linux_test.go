@@ -12,7 +12,7 @@ import (
 
 	hostfacts "github.com/AviaryDevs/solovey-ui/componenthost/hostsurface"
 	hostresources "github.com/AviaryDevs/solovey-ui/componenthost/resources"
-	processevidence "github.com/AviaryDevs/solovey-ui/internal/ops/processevidence"
+	processevidence "github.com/AviaryDevs/solovey-platform/processevidence"
 )
 
 func TestParseProcNetExcludesConnectedUDPClientPorts(t *testing.T) {
