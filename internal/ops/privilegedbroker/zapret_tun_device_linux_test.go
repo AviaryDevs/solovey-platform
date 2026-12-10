@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AviaryDevs/solovey-ui/network/planner"
+	"github.com/AviaryDevs/solovey-platform/network/routeevidence"
 	route "github.com/sagernet/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -16,7 +16,7 @@ import (
 func TestZapretTUNReservationIdentity(t *testing.T) {
 	revision := strings.Repeat("a", 64)
 	link := &route.Tuntap{
-		LinkAttrs:  route.LinkAttrs{Name: planner.ZapretTUNName, Index: 17, Alias: zapretTUNAliasPrefix + revision},
+		LinkAttrs:  route.LinkAttrs{Name: routeevidence.ZapretTUNName, Index: 17, Alias: zapretTUNAliasPrefix + revision},
 		Mode:       route.TUNTAP_MODE_TUN,
 		NonPersist: true,
 	}
