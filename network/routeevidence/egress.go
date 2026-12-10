@@ -1,0 +1,36 @@
+// Package routeevidence owns bounded observations of a host's admitted route
+// and hook configuration. It does not allocate or modify network resources.
+package routeevidence
+
+import (
+	"net/netip"
+	"strings"
+)
+
+// ZapretTUNName is the reserved device of the existing installed ingress
+// profile. The retained kernel deny fences it after the broker exits.
+const ZapretTUNName = "svzap-tun0"
+
+type ZapretEgress struct {
+	NamespaceCookie uint64
+	IfIndex         int32
+	// A zero address means that family has no admitted gateway in table main.
+	IPv4Gateway, IPv6Gateway netip.Addr
+	// RoutingMarkBits includes kernel RPDB selectors, not firewall writers.
+	RoutingMarkBits uint32
+	RouteRevision   string
+}
+
+// Valid reports whether the snapshot is structurally complete. The caller
+// must still establish freshness and bind the observation to its namespace.
+func (e ZapretEgress) Valid() bool {
+	return e.NamespaceCookie != 0 && e.IfIndex > 0 &&
+		len(e.RouteRevision) == 64 && strings.Trim(e.RouteRevision, "0123456789abcdef") == "" &&
+		(e.IPv4Gateway.IsValid() || e.IPv6Gateway.IsValid()) &&
+		(!e.IPv4Gateway.IsValid() || e.IPv4Gateway.Is4() && zapretGateway(e.IPv4Gateway)) &&
+		(!e.IPv6Gateway.IsValid() || e.IPv6Gateway.Is6() && !e.IPv6Gateway.Is4In6() && zapretGateway(e.IPv6Gateway))
+}
+
+func zapretGateway(addr netip.Addr) bool {
+	return addr.Zone() == "" && (addr.IsGlobalUnicast() || addr.IsLinkLocalUnicast())
+}
