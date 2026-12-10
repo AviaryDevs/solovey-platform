@@ -1,0 +1,16 @@
+# Solovey Platform
+
+In-process operating-system adapters for Solovey. The module owns process,
+listener and filesystem evidence, verified executable objects, and the bounded
+systemd and procd executable adapters. It also exposes the observed capability
+values shared by callers. Callers supply product policy and
+operation authority. Importing the module starts no processes or listeners.
+
+Linux-specific behavior is tested on Linux. Portable code and explicit
+unsupported-platform stubs are also tested on Windows. The module does not
+import a Core provider, the Panel, or Solovey Runtime.
+
+Run `go test -race -count=1 ./...` with `GOWORK=off`.
+
+See [NOTICE.md](NOTICE.md) for source provenance. Library versions are build
+inputs, not Solovey product releases.

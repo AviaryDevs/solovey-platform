@@ -1,0 +1,38 @@
+name: Platform source
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GOWORK: 'off'
+  GOFLAGS: -mod=readonly
+
+jobs:
+  platform-source:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: go.mod
+      - run: go mod verify
+      - run: go test -race -count=1 -timeout=5m ./...
+      - name: Check root-owned executable authority
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          modules=$(go env GOMODCACHE)
+          sudo -n env GOWORK=off GOFLAGS=-mod=readonly GOMODCACHE="$modules" GOPROXY=off GOTOOLCHAIN=local "$(command -v go)" test -count=1 -timeout=3m ./executableobject ./procdexec ./systemdexec
