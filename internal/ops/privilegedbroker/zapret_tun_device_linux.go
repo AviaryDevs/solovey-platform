@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/AviaryDevs/solovey-platform/network/routeevidence"
 	"github.com/AviaryDevs/solovey-ui/network/nftables"
-	"github.com/AviaryDevs/solovey-ui/network/planner"
 	route "github.com/sagernet/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -25,7 +25,7 @@ type preparedZapretTUN struct {
 	link    route.Link
 	route   route.Route
 	alias   string
-	forward planner.ZapretTUNForward
+	forward routeevidence.ZapretTUNForward
 }
 
 // Preflight checks access without creating a device or opening it to Panel.
@@ -49,8 +49,8 @@ func openZapretTUNDevice() (int, error) {
 	return fd, nil
 }
 
-func prepareZapretTUN(ctx context.Context, s planner.ZapretTUNScope, egress int, mtu uint32, generation string) (_ *preparedZapretTUN, failure error) {
-	ingress, err := planner.CheckZapretTUNScope(ctx, s, egress)
+func prepareZapretTUN(ctx context.Context, s routeevidence.ZapretTUNScope, egress int, mtu uint32, generation string) (_ *preparedZapretTUN, failure error) {
+	ingress, err := routeevidence.CheckZapretTUNScope(ctx, s, egress)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +80,7 @@ func prepareZapretTUN(ctx context.Context, s planner.ZapretTUNScope, egress int,
 			failure = errors.Join(failure, file.Close())
 		}
 	}()
-	request, err := unix.NewIfreq(planner.ZapretTUNName)
+	request, err := unix.NewIfreq(routeevidence.ZapretTUNName)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +88,7 @@ func prepareZapretTUN(ctx context.Context, s planner.ZapretTUNScope, egress int,
 	if err := unix.IoctlIfreq(fd, unix.TUNSETIFF, request); err != nil {
 		return nil, fmt.Errorf("create exclusive Zapret TUN device: %w", err)
 	}
-	link, err := h.LinkByName(planner.ZapretTUNName)
+	link, err := h.LinkByName(routeevidence.ZapretTUNName)
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +99,7 @@ func prepareZapretTUN(ctx context.Context, s planner.ZapretTUNScope, egress int,
 	if err := h.LinkSetMTU(link, int(mtu)); err != nil {
 		return nil, err
 	}
-	forward := planner.ZapretTUNForward{Scope: s, IngressIfIndex: ingress, DeviceIfIndex: link.Attrs().Index}
+	forward := routeevidence.ZapretTUNForward{Scope: s, IngressIfIndex: ingress, DeviceIfIndex: link.Attrs().Index}
 	table.LinkIndex, table.Scope, table.Protocol = forward.DeviceIfIndex, route.SCOPE_LINK, unix.RTPROT_STATIC
 	table.Dst = &net.IPNet{IP: s.Destination.Addr().AsSlice(), Mask: net.CIDRMask(s.Destination.Bits(), s.Destination.Addr().BitLen())}
 	if err := ctx.Err(); err != nil {
@@ -120,7 +120,7 @@ func zapretTUNRouteHandle() (*route.Handle, error) {
 	return h, nil
 }
 
-func (t *preparedZapretTUN) forwardPlan() *planner.ZapretTUNForward {
+func (t *preparedZapretTUN) forwardPlan() *routeevidence.ZapretTUNForward {
 	if t == nil {
 		return nil
 	}
@@ -179,7 +179,7 @@ const zapretTUNAliasPrefix = "solovey-zapret:"
 // requires the old device to be gone and creates a new exclusive descriptor.
 func zapretTUNReservationIndex(link route.Link, activeID string, canVerifyRetained bool) int {
 	tun, ok := link.(*route.Tuntap)
-	if !ok || tun == nil || tun.Name != planner.ZapretTUNName || tun.Index <= 0 ||
+	if !ok || tun == nil || tun.Name != routeevidence.ZapretTUNName || tun.Index <= 0 ||
 		tun.Mode != route.TUNTAP_MODE_TUN || !tun.NonPersist {
 		return 0
 	}
@@ -207,8 +207,8 @@ func exactZapretTUNPeerRoute(candidate route.Route, peer netip.Addr, ifindex int
 
 // Validate both parts of the listener reservation before making any exception
 // for a preflight while the previous Core still holds its TUN descriptor.
-func checkZapretTUNAddresses(ctx context.Context, scope *planner.ZapretTUNScope, activeID string,
-	verifyRetained func(context.Context, *planner.ZapretTUNScope) error,
+func checkZapretTUNAddresses(ctx context.Context, scope *routeevidence.ZapretTUNScope, activeID string,
+	verifyRetained func(context.Context, *routeevidence.ZapretTUNScope) error,
 ) error {
 	address, peer := scope.LocalTCP, scope.LocalTCP.Next()
 	h, err := zapretTUNRouteHandle()
@@ -217,7 +217,7 @@ func checkZapretTUNAddresses(ctx context.Context, scope *planner.ZapretTUNScope,
 	}
 	defer h.Close()
 	var activeIndex int
-	if link, err := h.LinkByName(planner.ZapretTUNName); err == nil {
+	if link, err := h.LinkByName(routeevidence.ZapretTUNName); err == nil {
 		activeIndex = zapretTUNReservationIndex(link, activeID, verifyRetained != nil)
 	}
 	family := route.FAMILY_V4
@@ -268,7 +268,7 @@ func checkZapretTUNAddresses(ctx context.Context, scope *planner.ZapretTUNScope,
 
 // Validate the current scope against the deny owner confirmed in the systemd
 // file descriptor store. This opens only an observer and cannot adopt the TUN.
-func (z *installedZapret) verifyRetainedTUN(ctx context.Context, scope *planner.ZapretTUNScope, replies bool) error {
+func (z *installedZapret) verifyRetainedTUN(ctx context.Context, scope *routeevidence.ZapretTUNScope, replies bool) error {
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return err
@@ -295,7 +295,7 @@ func (t *preparedZapretTUN) close() error {
 	defer h.Close()
 	live, err := h.LinkByIndex(t.forward.DeviceIfIndex)
 	var missing route.LinkNotFoundError
-	if err == nil && (live.Attrs().Name != planner.ZapretTUNName || live.Attrs().Alias != t.alias) {
+	if err == nil && (live.Attrs().Name != routeevidence.ZapretTUNName || live.Attrs().Alias != t.alias) {
 		err = errors.New("refusing to retire a replaced Zapret TUN link")
 	} else if err == nil {
 		err = h.LinkDel(live)

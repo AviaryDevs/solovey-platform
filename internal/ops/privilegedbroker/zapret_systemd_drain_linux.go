@@ -11,7 +11,7 @@ import (
 	"syscall"
 
 	"github.com/AviaryDevs/solovey-platform/processevidence"
-	"github.com/AviaryDevs/solovey-ui/network/planner"
+	"github.com/AviaryDevs/solovey-runtime/network/planner"
 	"github.com/mdlayher/netlink"
 	"github.com/mdlayher/socket"
 	"golang.org/x/sys/unix"
