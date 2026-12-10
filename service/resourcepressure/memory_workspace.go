@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/AviaryDevs/solovey-ui/internal/ops/mountevidence"
+	"github.com/AviaryDevs/solovey-platform/mountevidence"
 	domain "github.com/AviaryDevs/solovey-ui/internal/ops/resourcepressure"
 	"github.com/shirou/gopsutil/v4/mem"
 )
