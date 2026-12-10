@@ -230,12 +230,23 @@ func (f BackingProbeFact) revision() string {
 // Parse selects the longest mount point containing target. Callers supplying
 // fixtures then bind statfs facts with BindStatfs before sealing the result.
 func Parse(data []byte, target string) (Fact, error) {
+	return parseMount(data, target, false)
+}
+
+// ParseUniqueMount requires a single record at the selected mount point.
+// Callers requiring an unambiguous deployment mount can reject stacked mounts
+// without changing Parse's existing mount-selection contract.
+func ParseUniqueMount(data []byte, target string) (Fact, error) {
+	return parseMount(data, target, true)
+}
+
+func parseMount(data []byte, target string, unique bool) (Fact, error) {
 	target = path.Clean(target)
 	if len(data) == 0 || len(data) > MaxMountInfo || !canonicalAbsolute(target) {
 		return Fact{}, ErrUnavailable
 	}
 	var selected Fact
-	found := false
+	matches := 0
 	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
 	if len(lines) == 0 || len(lines) > MaxMounts {
 		return Fact{}, ErrUnavailable
@@ -251,36 +262,19 @@ func Parse(data []byte, target string) (Fact, error) {
 		if !pathContains(fact.MountPoint, target) {
 			continue
 		}
-		if !found || len(fact.MountPoint) > len(selected.MountPoint) || len(fact.MountPoint) == len(selected.MountPoint) && fact.MountID > selected.MountID {
-			selected, found = fact, true
+		// Containing mount points are prefixes of target, so equal lengths
+		// compare the same mount point. Count only the longest prefix.
+		if matches == 0 || len(fact.MountPoint) > len(selected.MountPoint) {
+			selected, matches = fact, 1
+		} else if fact.MountPoint == selected.MountPoint {
+			matches++
+			if fact.MountID > selected.MountID {
+				selected = fact
+			}
 		}
 	}
 	// Namespace handles and unlinked roots are inventory, not filesystem backing.
-	if !found || !canonicalAbsoluteAllowRoot(selected.Root) {
-		return Fact{}, ErrUnavailable
-	}
-	return selected, nil
-}
-
-// ParseUniqueMount requires a single record at the selected mount point.
-// Callers requiring an unambiguous deployment mount can reject stacked mounts
-// without changing Parse's existing mount-selection contract.
-func ParseUniqueMount(data []byte, target string) (Fact, error) {
-	selected, err := Parse(data, target)
-	if err != nil {
-		return Fact{}, err
-	}
-	count := 0
-	for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
-		f, err := parseLine(line, target)
-		if err != nil {
-			return Fact{}, err
-		}
-		if f.MountPoint == selected.MountPoint {
-			count++
-		}
-	}
-	if count != 1 {
+	if matches == 0 || unique && matches != 1 || !canonicalAbsoluteAllowRoot(selected.Root) {
 		return Fact{}, ErrUnavailable
 	}
 	return selected, nil

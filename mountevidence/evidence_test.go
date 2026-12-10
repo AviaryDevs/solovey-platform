@@ -1,6 +1,8 @@
 package mountevidence
 
 import (
+	"errors"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -21,6 +23,34 @@ func TestParseSelectsLongestContainingMountAndSealsStatfs(t *testing.T) {
 	}
 	if fact.MountID != 45 || fact.MountPoint != "/run/solovey-ui" || fact.Filesystem != "tmpfs" || !fact.Writable() || fact.Validate() != nil {
 		t.Fatalf("fact = %#v", fact)
+	}
+}
+
+func TestParseUniqueMountRejectsOnlyStackedSelectedPoint(t *testing.T) {
+	const target = "/run/solovey-ui/data"
+	const parent = "50 36 0:41 / /run rw,nosuid,nodev - tmpfs tmpfs rw,size=16384k\n"
+	const top = "51 44 0:41 /replacement /run/solovey-ui ro,nosuid,nodev - tmpfs tmpfs rw,size=8192k\n"
+	for _, data := range []string{parent + fixture, fixture + parent} {
+		regular, err := Parse([]byte(data), target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unique, err := ParseUniqueMount([]byte(data), target)
+		if err != nil || unique.MountID != 45 || !reflect.DeepEqual(unique, regular) {
+			t.Fatalf("stacked ancestor hid the unique longest match: %#v (%v)", unique, err)
+		}
+	}
+	for _, data := range []string{top + fixture, fixture + top} {
+		regular, err := Parse([]byte(data), target)
+		if err != nil || regular.MountID != 51 {
+			t.Fatalf("normal stacked-mount tie-break changed: %#v (%v)", regular, err)
+		}
+		if fact, err := ParseUniqueMount([]byte(data), target); !errors.Is(err, ErrUnavailable) || fact.MountID != 0 {
+			t.Fatalf("stacked selected mount was considered unique: %#v (%v)", fact, err)
+		}
+		if _, err := ParseUniqueMount([]byte(data+"\n"), target); err == nil || errors.Is(err, ErrUnavailable) {
+			t.Fatalf("malformed trailing record escaped full inventory validation: %v", err)
+		}
 	}
 }
 
