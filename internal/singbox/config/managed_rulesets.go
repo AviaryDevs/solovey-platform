@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/AviaryDevs/solovey-backend/security/ssrf"
+	"github.com/AviaryDevs/solovey-runtime/config/diagnostics"
 	configstorage "github.com/AviaryDevs/solovey-ui/config/storage"
-	"github.com/AviaryDevs/solovey-ui/internal/singbox/diagnostics"
 	"github.com/AviaryDevs/solovey-ui/util/common"
 	"github.com/sagernet/sing-box/common/srs"
 	C "github.com/sagernet/sing-box/constant"
