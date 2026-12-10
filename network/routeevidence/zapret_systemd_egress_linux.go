@@ -18,6 +18,16 @@ import (
 // approved device. It is a read-only startup check. The trusted administrator
 // must retire the installed path before adding privileged egress hooks.
 func CheckZapretEgressAdmission(ctx context.Context, ifindex int) error {
+	return checkZapretEgressAdmission(ctx, ifindex, false)
+}
+
+// Managed admission can run on kernels without TCX. The same classic qdisc
+// inventory is required and an indeterminate or unauthorized query still fails.
+func CheckManagedZapretEgressAdmission(ctx context.Context, ifindex int) error {
+	return checkZapretEgressAdmission(ctx, ifindex, true)
+}
+
+func checkZapretEgressAdmission(ctx context.Context, ifindex int, allowNoTCX bool) error {
 	if ifindex <= 0 {
 		return errors.New("invalid Zapret egress interface index")
 	}
@@ -68,6 +78,7 @@ func CheckZapretEgressAdmission(ctx context.Context, ifindex int) error {
 			return errors.New("a foreign tc queue or classifier conflicts with the Zapret egress profile")
 		}
 	}
+	var unsupported int
 	for _, direction := range []uint32{unix.BPF_TCX_INGRESS, unix.BPF_TCX_EGRESS} {
 		// linux/bpf.h BPF_PROG_QUERY. A zero count and nil result buffers
 		// request only the attached program count with existing NET_ADMIN.
@@ -78,12 +89,19 @@ func CheckZapretEgressAdmission(ctx context.Context, ifindex int) error {
 			ProgramFlags, LinkIDs, LinkFlags, Revision   uint64
 		}{IfIndex: uint32(ifindex), AttachType: direction}
 		_, _, errno := unix.Syscall(unix.SYS_BPF, unix.BPF_PROG_QUERY, uintptr(unsafe.Pointer(&query)), unsafe.Sizeof(query)) // #nosec G103 -- fixed kernel query structure.
+		if allowNoTCX && (errno == unix.EINVAL || errno == unix.EOPNOTSUPP) {
+			unsupported++
+			continue
+		}
 		if errno != 0 {
 			return fmt.Errorf("cannot establish that the Zapret interface has no TCX owner: %w", errno)
 		}
 		if query.Count != 0 {
 			return errors.New("a foreign TCX program conflicts with the Zapret egress profile")
 		}
+	}
+	if unsupported == 1 {
+		return errors.New("inconsistent TCX capability on the Zapret interface")
 	}
 	return ctx.Err()
 }
