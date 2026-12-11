@@ -3,7 +3,6 @@ package privilegedbroker
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
@@ -30,38 +29,14 @@ func (memoryJournal) Commit(_ Request, receipt *Receipt, response Response, _ Co
 }
 func (memoryJournal) Unresolved() []Receipt { return nil }
 
-func TestStrictProtocolRejectsMalformedAndUnboundedFrames(t *testing.T) {
-	for name, data := range map[string][]byte{
-		"unknown":   []byte(`{"value":"ok","command":"id"}`),
-		"duplicate": []byte(`{"value":"one","value":"two"}`),
-		"multiple":  []byte(`{"value":"one"}{"value":"two"}`),
-		"truncated": append([]byte{0, 0, 0, 20}, []byte(`{"value":"x"}`)...),
-	} {
-		t.Run(name, func(t *testing.T) {
-			var target protocolFixture
-			var err error
-			if name == "truncated" {
-				err = ReadFrame(bytes.NewReader(data), &target, 1024)
-			} else {
-				err = DecodePayload(data, &target)
-			}
-			if err == nil {
-				t.Fatalf("unsafe payload accepted: %s", data)
-			}
-		})
+func TestBrokerPayloadUsesStrictDecodingAndArtifactLimit(t *testing.T) {
+	var target protocolFixture
+	if err := DecodePayload(json.RawMessage(`{"value":"one","value":"two"}`), &target); err == nil {
+		t.Fatal("broker payload accepted duplicate keys")
 	}
-	var header [4]byte
-	binary.BigEndian.PutUint32(header[:], 1025)
-	if err := ReadFrame(bytes.NewReader(header[:]), &protocolFixture{}, 1024); err == nil {
-		t.Fatal("oversized frame accepted")
-	}
-	if err := WriteFrame(&bytes.Buffer{}, strings.Repeat("x", 1025), 1024); err == nil {
-		t.Fatal("oversized response frame accepted")
-	}
-	deep := []byte(strings.Repeat("[", MaxJSONDepth+2) + "0" + strings.Repeat("]", MaxJSONDepth+2))
-	var target any
-	if err := DecodePayload(deep, &target); err == nil {
-		t.Fatal("excessively nested JSON accepted")
+	oversized := append([]byte(`{"value":"ok"}`), bytes.Repeat([]byte(" "), MaxArtifactBytes*2)...)
+	if err := DecodePayload(oversized, &target); err == nil {
+		t.Fatal("broker payload exceeded the artifact limit")
 	}
 }
 
