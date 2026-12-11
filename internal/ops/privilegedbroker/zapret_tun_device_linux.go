@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/AviaryDevs/solovey-component-zapret/binding/nftables"
 	"github.com/AviaryDevs/solovey-platform/network/routeevidence"
-	"github.com/AviaryDevs/solovey-ui/network/nftables"
 	route "github.com/sagernet/netlink"
 	"golang.org/x/sys/unix"
 )
