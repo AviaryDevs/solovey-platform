@@ -1,4 +1,4 @@
-package nftables
+package nftadapter
 
 import (
 	"fmt"
@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	networkplan "github.com/AviaryDevs/solovey-runtime/network/planner"
-	hostresources "github.com/AviaryDevs/solovey-ui/componenthost/resources"
+	hostresources "github.com/AviaryDevs/solovey-host/componenthost/resources"
+	networkplan "github.com/AviaryDevs/solovey-host/network/intent"
 )
 
 type nftTimedElement struct {

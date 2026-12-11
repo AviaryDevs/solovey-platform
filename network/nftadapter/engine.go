@@ -1,4 +1,4 @@
-package nftables
+package nftadapter
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	networkplan "github.com/AviaryDevs/solovey-runtime/network/planner"
+	networkplan "github.com/AviaryDevs/solovey-host/network/planning"
 )
 
 // Engine is invoked only behind the existing authenticated typed broker. It

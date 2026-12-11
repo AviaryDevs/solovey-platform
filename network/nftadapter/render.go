@@ -1,17 +1,16 @@
-package nftables
+package nftadapter
 
 import (
 	"strconv"
 	"strings"
 	"time"
 
-	networkplan "github.com/AviaryDevs/solovey-runtime/network/planner"
+	networkplan "github.com/AviaryDevs/solovey-host/network/intent"
 )
 
-// RenderProtection materializes typed decisions only. Mutation still requires
-// accepted candidate identity and the existing privileged owner fence.
-func RenderProtection(intent networkplan.ProtectionEnforcementIntent, managed bool, at time.Time) string {
-	intent = networkplan.CanonicalProtectionIntent(intent)
+// RenderCanonicalProtection materializes intent ordered by the network planner.
+// Mutation still requires accepted candidate identity and the existing owner fence.
+func RenderCanonicalProtection(intent networkplan.ProtectionEnforcementIntent, managed bool, at time.Time) string {
 	if intent.Mode == networkplan.ProtectionEndpointMode {
 		return renderEndpointManagedNFTAt(intent, managed, at)
 	}

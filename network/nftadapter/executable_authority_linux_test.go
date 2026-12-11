@@ -1,6 +1,6 @@
 //go:build linux
 
-package nftables
+package nftadapter
 
 import (
 	"io"

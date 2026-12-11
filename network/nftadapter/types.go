@@ -1,5 +1,5 @@
-// Package nftables implements the closed local network platform adapter.
-package nftables
+// Package nftadapter implements the closed local network platform adapter.
+package nftadapter
 
 import canonical "github.com/AviaryDevs/solovey-host/network/nftcontract"
 

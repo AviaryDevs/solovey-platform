@@ -1,6 +1,6 @@
 //go:build linux && zapretproof
 
-package nftables
+package nftadapter
 
 import (
 	"context"
@@ -13,20 +13,35 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/AviaryDevs/solovey-runtime/network/planner"
+	"github.com/AviaryDevs/solovey-host/network/intent"
 )
+
+const zapretProbeTable = "solovey_zapret_probe"
+
+// ZapretProbePlan is the immutable planner view used by the qualification adapter.
+type ZapretProbePlan interface {
+	ProbeRevision() string
+	Queue() uint16
+	SocketMark() uint32
+	QueueMark() uint32
+	PacketScope() intent.ZapretPacketPathIntent
+	PacketPortIntervals(intent.PacketProtocol) []intent.PortInterval
+}
 
 // RenderZapretProbe is a compiler for the isolated namespace adapter only.
 // The production broker does not admit this table, hook, or queue action.
-func RenderZapretProbe(plan planner.ZapretPlan) (string, error) {
-	if plan.Plan().Revision() == "" || plan.Queue() == 0 || plan.SocketMark() == 0 || plan.QueueMark() == plan.SocketMark() {
+func RenderZapretProbe(plan ZapretProbePlan) (string, error) {
+	if plan == nil || !validSHA256(plan.ProbeRevision()) || plan.Queue() == 0 || plan.SocketMark() == 0 || plan.QueueMark() == plan.SocketMark() {
 		return "", errors.New("no validated Zapret probe plan")
 	}
 	scope := plan.PacketScope()
 	var text strings.Builder
-	table := "inet " + planner.ZapretProbeTable
-	fmt.Fprintf(&text, "create table %s { comment %q; }\n", table, probeComment(plan))
+	table := "inet " + zapretProbeTable
+	fmt.Fprintf(&text, "create table %s { comment %q; }\n", table, probeComment(plan.ProbeRevision()))
 	for _, network := range scope.Protocols {
+		if network != intent.PacketProtocolTCP && network != intent.PacketProtocolUDP {
+			return "", errors.New("invalid Zapret probe protocol")
+		}
 		fmt.Fprintf(&text, "add counter %s %s_seen\nadd counter %s %s_captured\n", table, network, table, network)
 	}
 	fmt.Fprintf(&text, "add chain %s outbound { type filter hook output priority 150; policy accept; }\n", table)
@@ -51,7 +66,7 @@ func RenderZapretProbe(plan planner.ZapretPlan) (string, error) {
 	return text.String(), nil
 }
 
-func probeComment(plan planner.ZapretPlan) string { return "solovey-r8a:" + plan.Plan().Revision() }
+func probeComment(revision string) string { return "solovey-r8a:" + revision }
 
 // ZapretProbe is the qualification-only platform adapter. It cannot start a
 // process, alter a prior table, or operate outside its original namespace.
@@ -60,12 +75,12 @@ type ZapretProbe struct {
 	guard     zapretGuard
 	namespace string
 	parent    string
-	plan      planner.ZapretPlan
+	revision  string
+	queue     uint16
 	candidate []byte
 }
 
 type ZapretProbeValidation struct {
-	accepted planner.Accepted
 	baseline string
 }
 
@@ -86,8 +101,8 @@ var (
 	ErrZapretProbeRecovery = errors.New("Zapret probe mutation requires reconciliation")
 )
 
-func NewZapretProbe(plan planner.ZapretPlan, parentNamespace string) (*ZapretProbe, error) {
-	current, err := probeNamespace(parentNamespace)
+func NewZapretProbe(plan ZapretProbePlan, parentNamespace string) (*ZapretProbe, error) {
+	current, err := ProbeNamespace(parentNamespace)
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +119,7 @@ func NewZapretProbe(plan planner.ZapretPlan, parentNamespace string) (*ZapretPro
 		_ = executor.binary.Close()
 		return nil, errors.New("trusted tc executable not available")
 	}
-	return &ZapretProbe{executor: executor, guard: zapretGuard{binary: tc, mark: plan.SocketMark(), mask: plan.QueueMark()}, plan: plan,
+	return &ZapretProbe{executor: executor, guard: zapretGuard{binary: tc, mark: plan.SocketMark(), mask: plan.QueueMark()}, revision: plan.ProbeRevision(), queue: plan.Queue(),
 		parent: parentNamespace, namespace: current, candidate: []byte(candidate)}, nil
 }
 
@@ -112,7 +127,8 @@ func (p *ZapretProbe) Close() error {
 	return errors.Join(p.executor.binary.Close(), p.guard.binary.Close())
 }
 
-func probeNamespace(parent string) (string, error) {
+// ProbeNamespace confines tests to the existing loopback-only network namespace.
+func ProbeNamespace(parent string) (string, error) {
 	current, err := os.Readlink("/proc/self/ns/net")
 	initNS, initErr := os.Readlink("/proc/1/ns/net")
 	links, linkErr := net.Interfaces()
@@ -124,7 +140,7 @@ func probeNamespace(parent string) (string, error) {
 }
 
 func (p *ZapretProbe) currentNamespace() error {
-	if current, err := probeNamespace(p.parent); err != nil || current != p.namespace {
+	if current, err := ProbeNamespace(p.parent); err != nil || current != p.namespace {
 		return errors.New("Zapret probe namespace changed")
 	}
 	return nil
@@ -144,7 +160,7 @@ func (p *ZapretProbe) QueuePeer() (uint32, error) {
 		return 0, fmt.Errorf("%w: invalid inventory", ErrZapretProbeQueue)
 	}
 	fields := strings.Fields(string(raw))
-	if len(fields) != 9 || fields[0] != strconv.Itoa(int(p.plan.Queue())) {
+	if len(fields) != 9 || fields[0] != strconv.Itoa(int(p.queue)) {
 		return 0, ErrZapretProbeQueue
 	}
 	peer, err := strconv.ParseUint(fields[1], 10, 32)
@@ -203,7 +219,7 @@ func (p *ZapretProbe) snapshot(ctx context.Context) (zapretProbeSnapshot, error)
 				wrapper[kind], _ = json.Marshal(counter)
 				item, _ = json.Marshal(wrapper)
 			}
-			if data.Family != "inet" || data.Table != planner.ZapretProbeTable && !(kind == "table" && data.Name == planner.ZapretProbeTable) {
+			if data.Family != "inet" || data.Table != zapretProbeTable && !(kind == "table" && data.Name == zapretProbeTable) {
 				other = append(other, item)
 				continue
 			}
@@ -227,7 +243,9 @@ func (p *ZapretProbe) snapshot(ctx context.Context) (zapretProbeSnapshot, error)
 	return result, nil
 }
 
-func (p *ZapretProbe) Validate(ctx context.Context, facts planner.Facts) (ZapretProbeValidation, error) {
+func (p *ZapretProbe) CandidateDigest() string { return sha256Hex(p.candidate) }
+
+func (p *ZapretProbe) Validate(ctx context.Context) (ZapretProbeValidation, error) {
 	before, err := p.snapshot(ctx)
 	if err != nil {
 		return ZapretProbeValidation{}, err
@@ -238,8 +256,7 @@ func (p *ZapretProbe) Validate(ctx context.Context, facts planner.Facts) (Zapret
 	if _, _, err := p.executor.runWithInput(ctx, p.candidate, "--check", "-f", "-"); err != nil {
 		return ZapretProbeValidation{}, err
 	}
-	accepted, err := planner.Accept(p.plan.Plan(), facts, sha256Hex(p.candidate))
-	return ZapretProbeValidation{accepted: accepted, baseline: before.baseline}, err
+	return ZapretProbeValidation{baseline: before.baseline}, nil
 }
 
 func (p *ZapretProbe) requireAbsent(ctx context.Context, before zapretProbeSnapshot) error {
@@ -250,9 +267,13 @@ func (p *ZapretProbe) requireAbsent(ctx context.Context, before zapretProbeSnaps
 	return nil
 }
 
-func (p *ZapretProbe) Apply(ctx context.Context, validated ZapretProbeValidation, current planner.Facts) (ZapretProbeSeal, error) {
-	candidateDigest := sha256Hex(p.candidate)
-	if err := planner.CheckAccepted(validated.accepted, current, candidateDigest); err != nil {
+// Apply uses the fixture's current planner acceptance before touching the isolated namespace.
+func (p *ZapretProbe) Apply(ctx context.Context, validated ZapretProbeValidation, admitted func(candidateDigest string) error) (ZapretProbeSeal, error) {
+	candidateDigest := p.CandidateDigest()
+	if admitted == nil {
+		return ZapretProbeSeal{}, errors.New("Zapret probe planner acceptance is unavailable")
+	}
+	if err := admitted(candidateDigest); err != nil {
 		return ZapretProbeSeal{}, err
 	}
 	before, err := p.snapshot(ctx)
@@ -277,15 +298,15 @@ func (p *ZapretProbe) Apply(ctx context.Context, validated ZapretProbeValidation
 		return ZapretProbeSeal{}, errors.Join(ErrZapretProbeRecovery, err)
 	}
 	after, err := p.snapshot(ctx)
-	if err != nil || after.table == "" || after.marker != probeComment(p.plan) || after.baseline != before.baseline {
+	if err != nil || after.table == "" || after.marker != probeComment(p.revision) || after.baseline != before.baseline {
 		return ZapretProbeSeal{}, errors.Join(ErrZapretProbeRecovery, err)
 	}
-	return ZapretProbeSeal{PlanRevision: p.plan.Plan().Revision(), CandidateDigest: candidateDigest,
+	return ZapretProbeSeal{PlanRevision: p.revision, CandidateDigest: candidateDigest,
 		BeforeDigest: before.baseline, TableDigest: after.table, GuardDigest: guard, QueuePeer: peer}, nil
 }
 
 func (p *ZapretProbe) verifySeal(seal ZapretProbeSeal) error {
-	if seal.PlanRevision != p.plan.Plan().Revision() || seal.CandidateDigest != sha256Hex(p.candidate) ||
+	if seal.PlanRevision != p.revision || seal.CandidateDigest != sha256Hex(p.candidate) ||
 		!validSHA256(seal.BeforeDigest) || !validSHA256(seal.TableDigest) || !validSHA256(seal.GuardDigest) || seal.QueuePeer == 0 {
 		return errors.New("Zapret probe completion does not match its plan")
 	}
@@ -310,7 +331,7 @@ func (p *ZapretProbe) verify(ctx context.Context, seal ZapretProbeSeal, checkBef
 	if err != nil {
 		return err
 	}
-	if current.table != seal.TableDigest || current.marker != probeComment(p.plan) {
+	if current.table != seal.TableDigest || current.marker != probeComment(p.revision) {
 		return errors.New("Zapret probe table changed before verification")
 	}
 	if checkBeforeImage && current.baseline != seal.BeforeDigest {
@@ -340,7 +361,7 @@ func (p *ZapretProbe) Rollback(ctx context.Context, seal ZapretProbeSeal) error 
 	if before.table == "" && guard == "" {
 		return nil // the before-image (absence) already holds
 	}
-	if before.table != "" && (before.table != seal.TableDigest || before.marker != probeComment(p.plan)) {
+	if before.table != "" && (before.table != seal.TableDigest || before.marker != probeComment(p.revision)) {
 		return errors.New("refusing to remove a changed Zapret probe table")
 	}
 	if before.table != "" {

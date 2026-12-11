@@ -38,6 +38,16 @@ jobs:
           go test -tags zapretproof -c -o "$RUNNER_TEMP/routeevidence.test" ./network/routeevidence
           sudo -n unshare --net -- env SOLOVEY_TEST_PARENT_NETNS="$parent" \
             "$RUNNER_TEMP/routeevidence.test" -test.run '^TestZapretLinuxGatewaySnapshot$' -test.timeout=45s -test.v
+      - name: Verify owned nft transactions in a disposable network namespace
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y nftables iproute2
+          go test -tags zapretproof -count=1 -timeout=3m ./network/nftadapter
+          go test -c -o "$RUNNER_TEMP/nftadapter.test" ./network/nftadapter
+          sudo -n unshare --net sh -c 'set -eu; ip link set lo up; export SUI_NFT_HOST_TESTS=1; exec "$1" -test.v -test.timeout=2m' sh "$RUNNER_TEMP/nftadapter.test"
       - name: Check root-owned executable authority
         if: runner.os == 'Linux'
         shell: bash

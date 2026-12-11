@@ -1,4 +1,4 @@
-package nftables
+package nftadapter
 
 import "errors"
 

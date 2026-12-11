@@ -1,4 +1,4 @@
-package nftables
+package nftadapter
 
 import (
 	"bytes"
@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	networkplan "github.com/AviaryDevs/solovey-runtime/network/planner"
+	networkplan "github.com/AviaryDevs/solovey-host/network/planning"
 )
 
 func TestNFTAdvancedCapabilitiesRequireIndependentReadOnlyCheckProof(t *testing.T) {

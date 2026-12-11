@@ -11,7 +11,7 @@ executables, arguments, tables or shell commands. The deployment-owned managed
 root retains artifact path and authority checks. A familiar table name is not
 ownership: valid managed grammar and the sealed expected identity are required.
 
-Unit and fake-executor regressions run with `go test ./network/nftables`.
+Unit and fake-executor regressions run with `go test ./network/nftadapter`.
 Linux integration tests require `SUI_NFT_HOST_TESTS=1` **inside a disposable
 network namespace**; CI builds one test binary and runs it with `unshare --net`.
 They prove real nft check/apply/observe/rollback, temporal membership, foreign

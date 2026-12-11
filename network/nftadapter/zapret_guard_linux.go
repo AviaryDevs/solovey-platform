@@ -1,6 +1,6 @@
 //go:build linux && zapretproof
 
-package nftables
+package nftadapter
 
 import (
 	"context"
