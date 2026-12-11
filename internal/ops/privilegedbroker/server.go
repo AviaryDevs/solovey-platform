@@ -8,6 +8,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/AviaryDevs/solovey-platform/brokertransport"
 )
 
 type Attestor interface {
@@ -32,12 +34,9 @@ type Server struct {
 	Now               func() time.Time
 	BootID            string
 	mutation          sync.Mutex
-	limit             chan struct{}
+	transport         *brokertransport.Server
 	auditMu           sync.Mutex
 	denials           map[string]uint64
-	connMu            sync.Mutex
-	conns             map[*net.UnixConn]struct{}
-	connWG            sync.WaitGroup
 	authorityMu       sync.Mutex
 	authorityRevision string
 	retiring          bool
@@ -129,7 +128,7 @@ func NewServer(registry *Registry, journal Journal, attestor Attestor, bootID st
 		return nil, errors.New("broker server dependencies are required")
 	}
 	server := &Server{Registry: registry, Journal: journal, Attestor: attestor, Now: time.Now,
-		BootID: bootID, limit: make(chan struct{}, 32), denials: make(map[string]uint64, 16), conns: make(map[*net.UnixConn]struct{}),
+		BootID: bootID, transport: brokertransport.NewServer(), denials: make(map[string]uint64, 16),
 		authorityCancels: make(map[uint64]context.CancelFunc), authorityIdle: make(chan struct{})}
 	close(server.authorityIdle)
 	if revision, ok := attestorRevision(attestor); ok {
@@ -147,80 +146,27 @@ func NewServer(registry *Registry, journal Journal, attestor Attestor, bootID st
 }
 
 func (s *Server) Serve(ctx context.Context, listener *net.UnixListener, role Role) error {
-	if s == nil || listener == nil || role != RolePanel && role != RoleSSHProof {
+	if s == nil || role != RolePanel && role != RoleSSHProof {
 		return errors.New("broker listener is invalid")
 	}
-	if ctx.Err() != nil {
-		return nil
-	}
-	if err := preparePeerListener(listener); err != nil {
-		return errors.New("broker listener credential authority is unavailable")
-	}
-	for {
-		if err := listener.SetDeadline(time.Now().Add(time.Second)); err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
-		connection, err := listener.AcceptUnix()
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
-				continue
-			}
-			return err
-		}
-		if err := preparePeerConnection(connection); err != nil {
-			_ = connection.Close()
-			continue
-		}
-		select {
-		case s.limit <- struct{}{}:
-			s.connMu.Lock()
-			s.conns[connection] = struct{}{}
-			s.connWG.Add(1)
-			s.connMu.Unlock()
-			go func() {
-				defer func() {
-					s.connMu.Lock()
-					delete(s.conns, connection)
-					s.connMu.Unlock()
-					s.connWG.Done()
-					<-s.limit
-				}()
-				s.serveConnection(ctx, connection, role)
-			}()
-		default:
-			_ = connection.Close()
-		}
-	}
+	return s.transport.Serve(ctx, listener, func(ctx context.Context, connection *net.UnixConn) {
+		s.serveConnection(ctx, connection, role)
+	})
 }
 
-// ShutdownConnections interrupts active framed requests after listeners have
-// stopped accepting. WaitConnections can then prove that no handler or audit
-// callback survives broker shutdown.
 func (s *Server) ShutdownConnections() {
-	if s == nil {
-		return
+	if s != nil {
+		s.transport.ShutdownConnections()
 	}
-	s.connMu.Lock()
-	for connection := range s.conns {
-		_ = connection.Close()
-	}
-	s.connMu.Unlock()
 }
 
 func (s *Server) WaitConnections() {
 	if s != nil {
-		s.connWG.Wait()
+		s.transport.WaitConnections()
 	}
 }
 
 func (s *Server) serveConnection(ctx context.Context, connection *net.UnixConn, role Role) {
-	defer connection.Close()
 	started := time.Now()
 	lease, err := s.beginAuthority(ctx)
 	if err != nil {
