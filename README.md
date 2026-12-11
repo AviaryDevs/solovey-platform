@@ -18,3 +18,7 @@ inputs, not Solovey product releases.
 
 `network/listen` owns the TCP bind retry for an explicitly configured address
 that no longer belongs to this host. The caller supplies the fallback warning.
+
+`dnsevidence` observes multicast interface eligibility and ownership of the
+local resolve1 bus name. Callers use those facts to validate selected DNS
+transports.
