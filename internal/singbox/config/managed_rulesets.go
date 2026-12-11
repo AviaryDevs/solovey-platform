@@ -48,7 +48,7 @@ func managedRuSmartDatPath() string {
 func managedRuleSetConfigUsesRuSmart(data json.RawMessage) (bool, error) {
 	var top struct {
 		Route struct {
-			RuleSet []dnsObject `json:"rule_set"`
+			RuleSet []map[string]json.RawMessage `json:"rule_set"`
 		} `json:"route"`
 	}
 	if err := json.Unmarshal(data, &top); err != nil {
@@ -60,13 +60,13 @@ func managedRuleSetConfigUsesRuSmart(data json.RawMessage) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if finding := managedRuSmartIdentityFinding(ruleSet, tags, fmt.Sprintf("route.rule_set[%d]", i)); finding != nil {
+		if finding := managedRuSmartRuleSet().IdentityFinding(ruleSet, tags, fmt.Sprintf("route.rule_set[%d]", i)); finding != nil {
 			return false, diagnostics.FirstError([]diagnostics.Finding{*finding})
 		}
 		for _, tag := range tags {
 			uses = uses || tag == managedRuSmartRuleSetTag
 		}
-		initial := dnsString(ruleSet, "initial_path")
+		initial := readRawString(ruleSet, "initial_path")
 		uses = uses || initial == managedRuSmartRuleSetRelativePath || initial == managedRuSmartRuleSetPath()
 	}
 	return uses, nil
@@ -142,10 +142,10 @@ func rewriteManagedRuSmartRuleSet(data json.RawMessage, path string) (json.RawMe
 		if !managed {
 			continue
 		}
-		var owned dnsObject
+		var owned map[string]json.RawMessage
 		encoded, _ := json.Marshal(ruleSet)
 		_ = json.Unmarshal(encoded, &owned)
-		if finding := managedRuSmartIdentityFinding(owned, tags, "route.rule_set"); finding != nil {
+		if finding := managedRuSmartRuleSet().IdentityFinding(owned, tags, "route.rule_set"); finding != nil {
 			return data, false, diagnostics.FirstError([]diagnostics.Finding{*finding})
 		}
 		if stringAny(ruleSet["type"]) != C.RuleSetTypeLocal {
@@ -176,25 +176,6 @@ func stringAny(value any) string {
 		return str
 	}
 	return ""
-}
-
-func managedRuSmartIdentityFinding(set dnsObject, tags []string, path string) *diagnostics.Finding {
-	managed := false
-	for _, tag := range tags {
-		managed = managed || tag == managedRuSmartRuleSetTag
-	}
-	if !managed {
-		return nil
-	}
-	conflict := len(tags) != 1 || dnsString(set, "type") != C.RuleSetTypeLocal || (dnsString(set, "path") != managedRuSmartRuleSetRelativePath && dnsString(set, "path") != managedRuSmartRuleSetPath()) || (dnsString(set, "format") != "" && dnsString(set, "format") != C.RuleSetFormatBinary)
-	for _, key := range []string{"url", "download_detour", "http_client", "initial_path", "update_interval", "rules"} {
-		conflict = conflict || activeDNSRaw(set[key])
-	}
-	if conflict {
-		finding := ruleSetFailure(path, "ruleset_managed_identity_conflict", "Resolve the operator definition versus the reserved local managed identity. Use a custom tag or select the managed asset explicitly; original fields are preserved.")
-		return &finding
-	}
-	return nil
 }
 
 func ensureGeositeRuSmartDirectRuleSet(ctx context.Context) (string, error) {
