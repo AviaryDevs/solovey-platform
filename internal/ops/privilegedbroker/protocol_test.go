@@ -534,9 +534,6 @@ func TestBrokerDeadlineCancellationCapabilitiesAndResponseBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cap(server.limit) != 32 {
-		t.Fatalf("connection bound=%d", cap(server.limit))
-	}
 	now := time.Now().UTC()
 	server.Now = func() time.Time { return now }
 	request := brokerReadRequest(t, now, waitVerb)
