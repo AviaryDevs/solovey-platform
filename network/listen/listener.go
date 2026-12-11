@@ -1,11 +1,9 @@
-package bind
+// Package listen provides TCP listener operations for the local platform.
+package listen
 
-import (
-	"net"
+import "net"
 
-	logger "github.com/AviaryDevs/solovey-ui/logger"
-)
-
+// ListenResult records the effective listener and any admitted fallback.
 type ListenResult struct {
 	Listener      net.Listener
 	RequestedAddr string
@@ -14,7 +12,10 @@ type ListenResult struct {
 	BindError     error
 }
 
-func ListenWithFallbackResult(addr, host string, port string) (ListenResult, error) {
+// TCPWithLoopbackFallback listens on addr. If the requested host is explicit
+// and its address is unavailable locally, it retries on IPv4 loopback. The
+// optional report callback runs before the retry, including a failed retry.
+func TCPWithLoopbackFallback(addr, host, port string, report func(requested string, cause error, fallback string)) (ListenResult, error) {
 	result := ListenResult{RequestedAddr: addr}
 	listener, err := net.Listen("tcp", addr)
 	if err == nil {
@@ -25,10 +26,9 @@ func ListenWithFallbackResult(addr, host string, port string) (ListenResult, err
 		return result, err
 	}
 	fallback := net.JoinHostPort("127.0.0.1", port)
-	logger.Warningf(
-		"could not bind on %s (%v); falling back to loopback %s. Update the listen address from the UI to silence this warning.",
-		addr, err, fallback,
-	)
+	if report != nil {
+		report(addr, err, fallback)
+	}
 	listener, fallbackErr := net.Listen("tcp", fallback)
 	if fallbackErr != nil {
 		return result, fallbackErr

@@ -1,6 +1,6 @@
 //go:build windows
 
-package bind
+package listen
 
 import (
 	"errors"

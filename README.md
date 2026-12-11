@@ -15,3 +15,6 @@ Run `go test -race -count=1 ./...` with `GOWORK=off`.
 
 See [NOTICE.md](NOTICE.md) for source provenance. Library versions are build
 inputs, not Solovey product releases.
+
+`network/listen` owns the TCP bind retry for an explicitly configured address
+that no longer belongs to this host. The caller supplies the fallback warning.
