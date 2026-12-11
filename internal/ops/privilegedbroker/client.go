@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/AviaryDevs/solovey-platform/brokerframe"
 	"net"
 	"sync/atomic"
 	"time"
@@ -81,10 +82,10 @@ func (c *Client) Invoke(ctx context.Context, call Call, target any) (*Receipt, e
 		IdempotencyKey: call.IdempotencyKey, Fence: call.Fence, Expected: call.Expected,
 		DeadlineAt: now.Add(timeout).UnixMilli(), Purpose: call.Purpose, RecoveryRef: call.RecoveryRef,
 		PayloadDigest: payloadDigest, Payload: payload}
-	encoded, err := marshalFrame(request, MaxRequestBytes)
+	encoded, err := brokerframe.MarshalFrame(request, MaxRequestBytes)
 	if call.Verb == VerbZapretValidate || call.Verb == VerbZapretAcquire {
 		if err == nil {
-			err = validateJSON(encoded)
+			err = brokerframe.ValidateJSON(encoded)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("selected Zapret bindings exceed or violate the broker request contract: %w", err)
@@ -118,7 +119,7 @@ func (c *Client) Invoke(ctx context.Context, call Call, target any) (*Receipt, e
 	}
 	deadline := now.Add(timeout)
 	_ = connection.SetDeadline(deadline)
-	if err := writeFrameBytes(connection, encoded); err != nil {
+	if err := brokerframe.WriteFrameBytes(connection, encoded); err != nil {
 		return nil, fmt.Errorf("%w: write request: %w", ErrOutcomeUnconfirmed, err)
 	}
 	var response Response
