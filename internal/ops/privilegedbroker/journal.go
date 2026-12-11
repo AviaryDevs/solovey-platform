@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/AviaryDevs/solovey-platform/brokerframe"
 	"io"
 	"os"
 	"path/filepath"
@@ -342,7 +343,7 @@ func parseJournal(data []byte, recoverTail bool) (loadedJournal, error) {
 			return loadedJournal{}, errors.New("broker receipt journal row exceeds its bounded contract")
 		}
 		var row journalRow
-		if err := decodeStrict(line, &row); err != nil || validateJournalRow(row) != nil {
+		if err := brokerframe.DecodeStrict(line, &row); err != nil || validateJournalRow(row) != nil {
 			return loadedJournal{}, errors.New("broker receipt journal contains an invalid committed record")
 		}
 		rows = append(rows, row)
