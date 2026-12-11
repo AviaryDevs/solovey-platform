@@ -23,3 +23,8 @@ rewriting any published Platform commit or tag. Use `git log --full-history
 an `Original-Commit` trailer pointing to the exact original GitHub commit.
 Filtering rewrites the tree and parent IDs so unrelated Panel files are not
 part of the imported history.
+
+TCP listener handling and its unit tests were adapted from the
+[Product listener adapter](https://github.com/AviaryDevs/solovey-ui/tree/b528a58fa1cc0b2dc7e011dde0d50ca11479e3b1/network/bind).
+The scoped history preserves authorship, earlier filenames and original commit links.
+Relocation `6c0fdff1a3116e7c5c8b930cac3d77fac434dd83` precedes implementation edits.
