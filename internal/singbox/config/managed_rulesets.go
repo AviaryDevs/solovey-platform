@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/AviaryDevs/solovey-backend/security/ssrf"
+	"github.com/AviaryDevs/solovey-runtime/config/baseconfig"
 	"github.com/AviaryDevs/solovey-runtime/config/diagnostics"
 	configstorage "github.com/AviaryDevs/solovey-ui/config/storage"
 	"github.com/AviaryDevs/solovey-ui/util/common"
@@ -55,7 +56,7 @@ func managedRuleSetConfigUsesRuSmart(data json.RawMessage) (bool, error) {
 	}
 	uses := false
 	for i, ruleSet := range top.Route.RuleSet {
-		tags, err := RuleSetTags(ruleSet["tag"])
+		tags, err := baseconfig.RuleSetTags(ruleSet["tag"])
 		if err != nil {
 			return false, err
 		}
@@ -86,6 +87,15 @@ func EnsureManagedRuleSetsForConfig(data json.RawMessage) error {
 		return common.NewError("prepare RU smart rule-set: ", err)
 	}
 	return nil
+}
+
+// NormalizeBaseConfig applies the Panel storage-path policy while Runtime
+// owns the shared validation and encoding of the base document.
+func NormalizeBaseConfig(data json.RawMessage) (string, error) {
+	return baseconfig.NormalizeBaseConfig(data, func(raw json.RawMessage) (json.RawMessage, error) {
+		projected, _, err := NormalizeManagedRuleSetsForStorage(raw)
+		return projected, err
+	})
 }
 
 func NormalizeManagedRuleSetsForStorage(data json.RawMessage) (json.RawMessage, bool, error) {
@@ -124,7 +134,7 @@ func rewriteManagedRuSmartRuleSet(data json.RawMessage, path string) (json.RawMe
 			}
 		}
 		rawTag, _ := json.Marshal(ruleSet["tag"])
-		tags, _ := RuleSetTags(rawTag)
+		tags, _ := baseconfig.RuleSetTags(rawTag)
 		managed := false
 		for _, tag := range tags {
 			managed = managed || tag == managedRuSmartRuleSetTag
