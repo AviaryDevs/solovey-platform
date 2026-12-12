@@ -26,3 +26,7 @@ transports.
 `listenerevidence.ObserveInventory` returns a best-effort Linux socket and
 process snapshot within a Host observation budget. Its results are not a
 process-specific ownership proof and cannot grant operation authority.
+
+`network/proxyhttp` constructs direct, HTTP(S) proxy and context-bounded SOCKS5
+clients. An explicit proxy always requires the caller's URL admission policy.
+Construction does not dial or read feature settings.

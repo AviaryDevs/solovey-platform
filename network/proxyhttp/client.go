@@ -1,32 +1,35 @@
-//go:build !minimal
-
-package telegram
+// Package proxyhttp builds an HTTP client for a caller-admitted proxy.
+package proxyhttp
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
 	"time"
 
-	"github.com/AviaryDevs/solovey-backend/security/ssrf"
-	"github.com/AviaryDevs/solovey-ui/util/common"
 	"golang.org/x/net/proxy"
 )
 
-const ProxyDialTime = 10 * time.Second
+const proxyDialTime = 10 * time.Second
 
-type ProxyConfig struct {
+type Config struct {
 	URL      string
 	Username string
 	Password string
 }
 
-func NewHTTPClient(cfg ProxyConfig) (*http.Client, error) {
+// NewHTTPClient validates a nonempty proxy URL with the caller's policy before
+// parsing credentials or constructing any transport. It does not dial.
+func NewHTTPClient(cfg Config, validate func(string) error) (*http.Client, error) {
 	if cfg.URL == "" {
 		return &http.Client{Timeout: 10 * time.Second}, nil
 	}
-	if err := ValidateProxyURL(cfg.URL); err != nil {
+	if validate == nil {
+		return nil, errors.New("proxy URL policy is required")
+	}
+	if err := validate(cfg.URL); err != nil {
 		return nil, err
 	}
 	parsed, err := url.Parse(cfg.URL)
@@ -55,7 +58,7 @@ func NewHTTPClient(cfg ProxyConfig) (*http.Client, error) {
 		if username != "" || password != "" {
 			auth = &proxy.Auth{User: username, Password: password}
 		}
-		transport, err := NewSOCKS5Transport(parsed.Host, auth)
+		transport, err := newSOCKS5Transport(parsed.Host, auth)
 		if err != nil {
 			return nil, err
 		}
@@ -64,29 +67,25 @@ func NewHTTPClient(cfg ProxyConfig) (*http.Client, error) {
 			Transport: transport,
 		}, nil
 	default:
-		return nil, common.NewError("unsupported telegram proxy scheme")
+		return nil, errors.New("unsupported proxy scheme")
 	}
 }
 
-func NewSOCKS5Transport(proxyHost string, auth *proxy.Auth) (*http.Transport, error) {
-	forward := &net.Dialer{Timeout: ProxyDialTime}
+func newSOCKS5Transport(proxyHost string, auth *proxy.Auth) (*http.Transport, error) {
+	forward := &net.Dialer{Timeout: proxyDialTime}
 	dialer, err := proxy.SOCKS5("tcp", proxyHost, auth, forward)
 	if err != nil {
 		return nil, err
 	}
 	contextDialer, ok := dialer.(proxy.ContextDialer)
 	if !ok {
-		return nil, common.NewError("telegram socks5 proxy does not support context dial")
+		return nil, errors.New("socks5 proxy does not support context dial")
 	}
 	return &http.Transport{
 		DialContext: func(ctx context.Context, network string, address string) (net.Conn, error) {
-			dialCtx, cancel := context.WithTimeout(ctx, ProxyDialTime)
+			dialCtx, cancel := context.WithTimeout(ctx, proxyDialTime)
 			defer cancel()
 			return contextDialer.DialContext(dialCtx, network, address)
 		},
 	}, nil
-}
-
-func ValidateProxyURL(rawURL string) error {
-	return ssrf.ValidateProxyURL(rawURL)
 }

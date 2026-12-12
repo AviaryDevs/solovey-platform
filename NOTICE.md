@@ -35,3 +35,11 @@ The scoped history `2b6edde91469f3f36ac8238ececf0337b944f904` is retained as
 an ancestor; `783cf3d73df7c1c6d6fe6c65e36e5ce16f79e5fb` preserves the four
 source blobs before adaptation. Only raw observation and its tests moved;
 Panel registry, SQLite lifetime, and SSH authority are not Platform inputs.
+
+The HTTP proxy transport and fixtures came from the Product's
+[`componentkit/telegram/http.go`](https://github.com/AviaryDevs/solovey-ui/blob/c1f48af16bb42b2e437eeccb2620efc2333b8ee1/componentkit/telegram/http.go)
+and `components/telegram/service/telegram_test.go`. The 15-commit ancestry
+`a305dfc45e5a57600745de5ff5eb415b7ec7acab` keeps the original paths and
+authorship, and relocation `05cd45f7b5424059b91b9a54bd0d708230eb5f7c` keeps
+the two original blobs before adaptation. The Product still admits proxy URLs
+and owns SQLite and Telegram integration fixtures.
