@@ -295,7 +295,7 @@ func (s *Server) handle(ctx context.Context, request Request, peer PeerIdentity,
 	deadline := time.UnixMilli(request.DeadlineAt)
 	operationContext, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	requestDigest := Digest(append(canonicalRequestAuthority(request), request.Payload...))
+	requestDigest := requestDigest(request)
 	var receipt *Receipt
 	checkGate := func() bool {
 		if gate == nil {
