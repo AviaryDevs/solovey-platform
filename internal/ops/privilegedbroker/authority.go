@@ -25,7 +25,7 @@ func (l *authorityLease) Release() {
 
 func attestorRevision(attestor Attestor) (string, bool) {
 	revisioned, ok := attestor.(interface{ AuthorityRevision() string })
-	if !ok || !digestPattern.MatchString(revisioned.AuthorityRevision()) {
+	if !ok || !validDigest(revisioned.AuthorityRevision()) {
 		return "", false
 	}
 	return revisioned.AuthorityRevision(), true
@@ -88,7 +88,7 @@ func (s *Server) authorityCurrent(revision string) bool {
 // waits for their bounded handlers to drain, and only then exposes the new
 // sealed generation.
 func (s *Server) RotateAuthority(ctx context.Context, next Attestor, revision string) error {
-	if s == nil || next == nil || !digestPattern.MatchString(revision) {
+	if s == nil || next == nil || !validDigest(revision) {
 		return errors.New("broker authority generation is invalid")
 	}
 	if actual, revisioned := attestorRevision(next); revisioned && actual != revision {
