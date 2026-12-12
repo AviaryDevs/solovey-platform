@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 	"time"
@@ -197,7 +198,7 @@ func ensurePrivateDirectory(fs journalFilesystem, root string, verifyOwner func(
 		}
 		info, err = fs.lstat(root)
 	}
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0o077 != 0 {
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		return errors.New("broker journal root ownership mode is unsafe")
 	}
 	if validateOwnership {
@@ -298,7 +299,7 @@ func (j *FileJournal) readJournalFile(path string, validateOwnership, recoverTai
 		return loadedJournal{}, err
 	}
 	info, statErr := file.Stat()
-	if statErr != nil || !info.Mode().IsRegular() || validateOwnership && info.Mode().Perm()&0o077 != 0 || info.Size() > maxJournalFileBytes {
+	if statErr != nil || !info.Mode().IsRegular() || validateOwnership && runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 || info.Size() > maxJournalFileBytes {
 		_ = file.Close()
 		return loadedJournal{}, errors.New("broker receipt journal is unsafe")
 	}
