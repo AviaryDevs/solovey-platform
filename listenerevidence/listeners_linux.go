@@ -7,6 +7,7 @@ package listenerevidence
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -342,7 +343,7 @@ func readSocketTables(pid int, network hostfacts.Network, allowedPorts map[uint1
 func parseSocketTable(data []byte, network hostfacts.Network, family hostfacts.Family, allowedPorts map[uint16]bool) ([]hostfacts.ListenerSocketIdentityV1, error) {
 	result := make([]hostfacts.ListenerSocketIdentityV1, 0)
 	byInode := make(map[string]string)
-	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	scanner := bufio.NewScanner(bytes.NewReader(data))
 	first := true
 	for scanner.Scan() {
 		if first {
@@ -350,11 +351,8 @@ func parseSocketTable(data []byte, network hostfacts.Network, family hostfacts.F
 			continue
 		}
 		fields := strings.Fields(scanner.Text())
-		if len(fields) < 10 || network == hostfacts.NetworkTCP && fields[3] != "0A" || network == hostfacts.NetworkUDP && !remoteUnspecified(fields[2]) {
-			continue
-		}
-		address, port, ok := parseProcAddress(fields[1], family)
-		if !ok || port == 0 || len(allowedPorts) != 0 && !allowedPorts[port] {
+		address, port, ok := parseProcListener(fields, network, family, true)
+		if !ok || len(allowedPorts) != 0 && !allowedPorts[port] {
 			continue
 		}
 		inode := fields[9]
@@ -378,6 +376,15 @@ func parseSocketTable(data []byte, network hostfacts.Network, family hostfacts.F
 	return result, nil
 }
 
+func parseProcListener(fields []string, network hostfacts.Network, family hostfacts.Family, strictFamily bool) (netip.Addr, uint16, bool) {
+	// Connected UDP sockets are clients, not listener candidates.
+	if len(fields) < 10 || network == hostfacts.NetworkTCP && fields[3] != "0A" || network == hostfacts.NetworkUDP && !remoteUnspecified(fields[2]) {
+		return netip.Addr{}, 0, false
+	}
+	address, port, ok := parseProcAddress(fields[1], family, strictFamily)
+	return address, port, ok && port != 0
+}
+
 func remoteUnspecified(value string) bool {
 	parts := strings.Split(value, ":")
 	if len(parts) != 2 || strings.Trim(parts[0], "0") != "" {
@@ -387,7 +394,7 @@ func remoteUnspecified(value string) bool {
 	return err == nil && port == 0
 }
 
-func parseProcAddress(value string, family hostfacts.Family) (netip.Addr, uint16, bool) {
+func parseProcAddress(value string, family hostfacts.Family, strictFamily bool) (netip.Addr, uint16, bool) {
 	parts := strings.Split(value, ":")
 	if len(parts) != 2 {
 		return netip.Addr{}, 0, false
@@ -397,12 +404,20 @@ func parseProcAddress(value string, family hostfacts.Family) (netip.Addr, uint16
 		return netip.Addr{}, 0, false
 	}
 	raw, err := hex.DecodeString(parts[0])
-	if err != nil || family == hostfacts.FamilyIPv4 && len(raw) != 4 || family == hostfacts.FamilyIPv6 && len(raw) != 16 {
+	if err != nil || (len(raw) != 4 && len(raw) != 16) {
 		return netip.Addr{}, 0, false
 	}
-	for index := 0; index < len(raw); index += 4 {
-		raw[index], raw[index+3] = raw[index+3], raw[index]
-		raw[index+1], raw[index+2] = raw[index+2], raw[index+1]
+	familyMatches := family == hostfacts.FamilyIPv4 && len(raw) == 4 || family == hostfacts.FamilyIPv6 && len(raw) == 16
+	if strictFamily && !familyMatches {
+		return netip.Addr{}, 0, false
+	}
+	// A best-effort inventory historically kept mismatched rows without
+	// reversing their bytes. Such rows never qualify as strict proof.
+	if familyMatches {
+		for index := 0; index < len(raw); index += 4 {
+			raw[index], raw[index+3] = raw[index+3], raw[index]
+			raw[index+1], raw[index+2] = raw[index+2], raw[index+1]
+		}
 	}
 	address, ok := netip.AddrFromSlice(raw)
 	if !ok {
