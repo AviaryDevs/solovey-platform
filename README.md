@@ -30,3 +30,9 @@ process-specific ownership proof and cannot grant operation authority.
 `network/proxyhttp` constructs direct, HTTP(S) proxy and context-bounded SOCKS5
 clients. An explicit proxy always requires the caller's URL admission policy.
 Construction does not dial or read feature settings.
+
+`brokerstate` owns the typed local envelope and the existing durable receipt
+format: replay, fences, completed authority, bounded compaction and interrupted
+write recovery. The product supplies the admitted root and ownership check,
+registered operations, peer proof and legacy retention policy. Local records
+share the journal lock and never register a broker operation.
