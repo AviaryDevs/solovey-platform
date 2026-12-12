@@ -54,7 +54,7 @@ func prepareZapretTUN(ctx context.Context, s routeevidence.ZapretTUNScope, egres
 	if err != nil {
 		return nil, err
 	}
-	if mtu < 1280 || mtu > 1500 || !digestPattern.MatchString(generation) {
+	if mtu < 1280 || mtu > 1500 || !validDigest(generation) {
 		return nil, errors.New("invalid installed Zapret TUN device parameters")
 	}
 	h, err := zapretTUNRouteHandle()
@@ -184,7 +184,7 @@ func zapretTUNReservationIndex(link route.Link, activeID string, canVerifyRetain
 		return 0
 	}
 	revision, ok := strings.CutPrefix(tun.Alias, zapretTUNAliasPrefix)
-	if !ok || !digestPattern.MatchString(revision) ||
+	if !ok || !validDigest(revision) ||
 		(activeID == "" && !canVerifyRetained) || (activeID != "" && revision != activeID) {
 		return 0
 	}
