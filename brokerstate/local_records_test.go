@@ -2,6 +2,7 @@ package brokerstate
 
 import (
 	"errors"
+	"io"
 	"path/filepath"
 	"testing"
 	"time"
@@ -21,8 +22,10 @@ func TestLocalRecordsKeepResourceAndReceiptAuthority(t *testing.T) {
 		Payload: request.Payload, PayloadDigest: request.PayloadDigest}
 	policy := CompletionPolicy{RetainUntilRelease: true}
 	var expired *LocalRecords
+	var copied LocalRecords
 	if err := j.WithLocalRecords(request.OperationID, func(records *LocalRecords) error {
 		expired = records
+		copied = *records
 		foreign := request
 		foreign.Fence.Resource = "another-owner"
 		if err := records.Complete(foreign, peer, result, policy, now); err == nil {
@@ -57,6 +60,9 @@ func TestLocalRecordsKeepResourceAndReceiptAuthority(t *testing.T) {
 	if _, _, err := expired.Retained(request.Verb); err == nil {
 		t.Fatal("escaped journal callback can still read authority")
 	}
+	if err := copied.Complete(request, peer, result, policy, now); err == nil || !copied.Status().Unresolved {
+		t.Fatal("copy of a journal scope outlived its callback")
+	}
 	if err := j.WithLocalRecords("another-owner", func(records *LocalRecords) error {
 		if _, ok, err := records.Retained(request.Verb); err != nil || ok {
 			t.Fatalf("unrelated owner observed the retained result: %t %v", ok, err)
@@ -64,6 +70,52 @@ func TestLocalRecordsKeepResourceAndReceiptAuthority(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLocalRecordsAfterWriteFailure(t *testing.T) {
+	for _, fault := range []string{"short-write", "directory-sync"} {
+		t.Run(fault, func(t *testing.T) {
+			root := testJournalRoot(t)
+			j, err := openTestJournal(root, "boot")
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(1_900_000_000, 0).UTC()
+			request := brokerMutationRequest(t, now, 1, "failed-local-record")
+			request.OperationID = request.Fence.Resource
+			peer := Digest([]byte("attested peer"))
+			result := Response{ProtocolVersion: request.ProtocolVersion, CapabilityRevision: request.CapabilityRevision,
+				RequestID: request.RequestID, OperationID: request.OperationID, Verb: request.Verb, OK: true,
+				Payload: request.Payload, PayloadDigest: request.PayloadDigest}
+			want := error(io.ErrShortWrite)
+			if fault == "short-write" {
+				j.fs = journalFilesystemWithFileFault(j.fs, j.path, fault)
+			} else {
+				want = errors.New("injected local directory sync failure")
+				j.fs.syncDirectory = func(string) error { return want }
+			}
+			err = j.WithLocalRecords(request.OperationID, func(records *LocalRecords) error {
+				return records.Complete(request, peer, result, CompletionPolicy{RetainUntilRelease: true}, now)
+			})
+			if !errors.Is(err, want) {
+				t.Fatalf("persistence returned %v, expected %v", err, want)
+			}
+			reopened, err := openTestJournal(root, "boot")
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertJournalDiskLiveEqual(t, j, reopened)
+			if err := reopened.WithLocalRecords(request.OperationID, func(records *LocalRecords) error {
+				retained, exists, err := records.Retained(request.Verb)
+				if err != nil || exists != (fault == "directory-sync") || records.Status().Unresolved {
+					t.Fatalf("closed local write recovery: %+v, present=%t, %v", retained, exists, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

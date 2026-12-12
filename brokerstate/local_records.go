@@ -10,6 +10,10 @@ import (
 // LocalRecords covers server-owned transitions that are never replayed as
 // framed requests. It is usable only inside its journal callback.
 type LocalRecords struct {
+	scope *localRecordScope
+}
+
+type localRecordScope struct {
 	mu       sync.Mutex
 	journal  *FileJournal
 	resource string
@@ -29,45 +33,57 @@ func (j *FileJournal) WithLocalRecords(resource string, use func(*LocalRecords) 
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	records := &LocalRecords{journal: j, resource: resource}
+	scope := &localRecordScope{journal: j, resource: resource}
 	defer func() {
-		records.mu.Lock()
-		records.journal = nil
-		records.mu.Unlock()
+		scope.mu.Lock()
+		scope.journal = nil
+		scope.mu.Unlock()
 	}()
-	return use(records)
+	return use(&LocalRecords{scope: scope})
 }
 
 func (records *LocalRecords) Status() LocalStatus {
-	records.mu.Lock()
-	defer records.mu.Unlock()
-	j := records.journal
+	if records == nil || records.scope == nil {
+		return LocalStatus{Unresolved: true}
+	}
+	scope := records.scope
+	scope.mu.Lock()
+	defer scope.mu.Unlock()
+	j := scope.journal
 	if j == nil {
 		return LocalStatus{Unresolved: true}
 	}
-	return LocalStatus{Sequence: j.sequence, FenceSequence: j.fences[records.resource], Unresolved: len(j.unresolved) != 0}
+	return LocalStatus{Sequence: j.sequence, FenceSequence: j.fences[scope.resource], Unresolved: len(j.unresolved) != 0}
 }
 
 func (records *LocalRecords) Seen(idempotencyKey string) bool {
-	records.mu.Lock()
-	defer records.mu.Unlock()
-	if records.journal == nil {
+	if records == nil || records.scope == nil {
 		return true
 	}
-	_, exists := records.journal.replays[idempotencyKey]
+	scope := records.scope
+	scope.mu.Lock()
+	defer scope.mu.Unlock()
+	if scope.journal == nil {
+		return true
+	}
+	_, exists := scope.journal.replays[idempotencyKey]
 	return exists
 }
 
 // Retained returns only a live, committed result for the scoped resource.
 // Copies keep callers from modifying indexed receipt authority.
 func (records *LocalRecords) Retained(verb Verb) (Response, bool, error) {
-	records.mu.Lock()
-	defer records.mu.Unlock()
-	j := records.journal
+	if records == nil || records.scope == nil {
+		return Response{}, false, errors.New("broker local record scope is invalid")
+	}
+	scope := records.scope
+	scope.mu.Lock()
+	defer scope.mu.Unlock()
+	j := scope.journal
 	if j == nil || !validVerb(string(verb)) {
 		return Response{}, false, errors.New("broker local record scope is invalid")
 	}
-	row, ok := j.liveCompleted[completedMutationKey(records.resource, verb, records.resource)]
+	row, ok := j.liveCompleted[completedMutationKey(scope.resource, verb, scope.resource)]
 	if !ok {
 		return Response{}, false, nil
 	}
@@ -83,14 +99,18 @@ func (records *LocalRecords) Retained(verb Verb) (Response, bool, error) {
 // Complete adds one completed row. There is no active row to replay for a
 // local checkpoint, but it consumes the next fence in the shared ledger.
 func (records *LocalRecords) Complete(request Request, peerRevision string, response Response, policy CompletionPolicy, now time.Time) error {
-	records.mu.Lock()
-	defer records.mu.Unlock()
-	j := records.journal
-	if j == nil || request.OperationID != records.resource || request.Fence.Resource != records.resource ||
+	if records == nil || records.scope == nil {
+		return errors.New("broker local record authority is invalid")
+	}
+	scope := records.scope
+	scope.mu.Lock()
+	defer scope.mu.Unlock()
+	j := scope.journal
+	if j == nil || request.OperationID != scope.resource || request.Fence.Resource != scope.resource ||
 		request.BootID != j.bootID || !validVerb(string(request.Verb)) || !digestPattern.MatchString(peerRevision) {
 		return errors.New("broker local record authority is invalid")
 	}
-	if request.Fence.Sequence == 0 || request.Fence.Sequence != j.fences[records.resource]+1 || j.sequence+1 == 0 || len(j.unresolved) != 0 {
+	if request.Fence.Sequence == 0 || request.Fence.Sequence != j.fences[scope.resource]+1 || j.sequence+1 == 0 || len(j.unresolved) != 0 {
 		return Failure(CodeRecoveryRequired, "broker journal has unresolved or exhausted mutation authority")
 	}
 	receipt := j.newMutationReceiptLocked(request, peerRevision, now)
