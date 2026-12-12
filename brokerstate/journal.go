@@ -1,4 +1,4 @@
-package privilegedbroker
+package brokerstate
 
 import (
 	"bytes"
@@ -72,19 +72,6 @@ type CompletionPolicy struct {
 	ReleasesVerb       Verb
 }
 
-type Journal interface {
-	Begin(Request, PeerIdentity, string, time.Time) (*Response, *Receipt, error)
-	Commit(Request, *Receipt, Response, CompletionPolicy, time.Time) (Response, error)
-	Unresolved() []Receipt
-}
-
-// CompletedMutationAuthority exposes only an already committed typed broker
-// result. It lets a handler recover server-owned rollback authority without
-// accepting a replacement checkpoint from the panel process.
-type CompletedMutationAuthority interface {
-	CompletedMutation(operationID string, verb Verb, fenceResource string) (Response, error)
-}
-
 type journalFile interface {
 	io.Reader
 	io.Writer
@@ -148,39 +135,53 @@ func newJournalIndexes() journalIndexes {
 }
 
 type FileJournal struct {
-	mu            sync.Mutex
-	root          string
-	path          string
-	bootID        string
-	sequence      uint64
-	previous      string
-	replays       map[string]replayRecord
-	fences        map[string]uint64
-	unresolved    map[string]Receipt
-	completed     map[string]journalRow
-	liveCompleted map[string]journalRow
-	released      map[string]struct{}
-	rows          []journalRow
-	fileBytes     int64
-	fs            journalFilesystem
+	mu                 sync.Mutex
+	root               string
+	path               string
+	bootID             string
+	legacyRetainedVerb Verb
+	verifyOwner        func(string) error
+	sequence           uint64
+	previous           string
+	replays            map[string]replayRecord
+	fences             map[string]uint64
+	unresolved         map[string]Receipt
+	completed          map[string]journalRow
+	liveCompleted      map[string]journalRow
+	released           map[string]struct{}
+	rows               []journalRow
+	fileBytes          int64
+	fs                 journalFilesystem
 }
 
-func OpenFileJournal(root, bootID string) (*FileJournal, error) {
-	return openFileJournal(root, bootID, realJournalFilesystem(), true)
+// Layout binds the existing on-disk format to the caller's admitted installation.
+// VerifyOwner must implement the ownership policy for the dedicated root and
+// each journal file. It is not called with paths from a framed request.
+type Layout struct {
+	Root               string
+	DirectoryName      string
+	BootID             string
+	LegacyRetainedVerb Verb
+	VerifyOwner        func(string) error
 }
 
-func openFileJournal(root, bootID string, fs journalFilesystem, validateOwnership bool) (*FileJournal, error) {
-	root = filepath.Clean(root)
-	if !filepath.IsAbs(root) || root == string(filepath.Separator) || filepath.Base(root) != "solovey-ui-broker" {
+func Open(layout Layout) (*FileJournal, error) {
+	return openFileJournal(layout, realJournalFilesystem(), true)
+}
+
+func openFileJournal(layout Layout, fs journalFilesystem, validateOwnership bool) (*FileJournal, error) {
+	root := filepath.Clean(layout.Root)
+	if !filepath.IsAbs(root) || root == string(filepath.Separator) || filepath.Base(root) != layout.DirectoryName {
 		return nil, errors.New("broker journal root is not the fixed dedicated directory")
 	}
-	if !fs.valid() {
-		return nil, errors.New("broker journal filesystem is incomplete")
+	if !fs.valid() || layout.VerifyOwner == nil || layout.LegacyRetainedVerb != "" && !validVerb(string(layout.LegacyRetainedVerb)) {
+		return nil, errors.New("broker journal filesystem or layout is incomplete")
 	}
-	if err := ensurePrivateDirectory(fs, root, validateOwnership); err != nil {
+	if err := ensurePrivateDirectory(fs, root, layout.VerifyOwner, validateOwnership); err != nil {
 		return nil, err
 	}
-	journal := &FileJournal{root: root, path: filepath.Join(root, journalFileName), bootID: bootID, fs: fs}
+	journal := &FileJournal{root: root, path: filepath.Join(root, journalFileName), bootID: layout.BootID,
+		legacyRetainedVerb: layout.LegacyRetainedVerb, verifyOwner: layout.VerifyOwner, fs: fs}
 	journal.installRows(nil, newJournalIndexes(), 0)
 	if err := journal.load(validateOwnership); err != nil {
 		return nil, err
@@ -188,7 +189,7 @@ func openFileJournal(root, bootID string, fs journalFilesystem, validateOwnershi
 	return journal, nil
 }
 
-func ensurePrivateDirectory(fs journalFilesystem, root string, validateOwnership bool) error {
+func ensurePrivateDirectory(fs journalFilesystem, root string, verifyOwner func(string) error, validateOwnership bool) error {
 	info, err := fs.lstat(root)
 	if errors.Is(err, os.ErrNotExist) {
 		if err := fs.mkdir(root, 0o700); err != nil {
@@ -200,7 +201,7 @@ func ensurePrivateDirectory(fs journalFilesystem, root string, validateOwnership
 		return errors.New("broker journal root ownership mode is unsafe")
 	}
 	if validateOwnership {
-		if err := validateOwnedByRoot(root); err != nil {
+		if err := verifyOwner(root); err != nil {
 			return err
 		}
 	}
@@ -302,7 +303,7 @@ func (j *FileJournal) readJournalFile(path string, validateOwnership, recoverTai
 		return loadedJournal{}, errors.New("broker receipt journal is unsafe")
 	}
 	if validateOwnership {
-		if err := validateOwnedByRoot(path); err != nil {
+		if err := j.verifyOwner(path); err != nil {
 			_ = file.Close()
 			return loadedJournal{}, err
 		}
@@ -312,14 +313,14 @@ func (j *FileJournal) readJournalFile(path string, validateOwnership, recoverTai
 	if readErr != nil || closeErr != nil || int64(len(data)) > maxJournalFileBytes {
 		return loadedJournal{}, errors.Join(readErr, closeErr, errors.New("broker receipt journal read failed"))
 	}
-	loaded, err := parseJournal(data, recoverTail)
+	loaded, err := parseJournal(data, recoverTail, j.legacyRetainedVerb)
 	if err != nil {
 		return loadedJournal{}, err
 	}
 	return loaded, nil
 }
 
-func parseJournal(data []byte, recoverTail bool) (loadedJournal, error) {
+func parseJournal(data []byte, recoverTail bool, legacyRetainedVerb Verb) (loadedJournal, error) {
 	prefixLength := len(data)
 	tailOffset := int64(-1)
 	if len(data) != 0 && data[len(data)-1] != '\n' {
@@ -348,7 +349,7 @@ func parseJournal(data []byte, recoverTail bool) (loadedJournal, error) {
 		}
 		rows = append(rows, row)
 	}
-	indexes, err := buildJournalIndexes(rows)
+	indexes, err := buildJournalIndexes(rows, legacyRetainedVerb)
 	if err != nil {
 		return loadedJournal{}, err
 	}
@@ -428,7 +429,7 @@ func validateJournalRow(row journalRow) error {
 	return nil
 }
 
-func buildJournalIndexes(rows []journalRow) (journalIndexes, error) {
+func buildJournalIndexes(rows []journalRow, legacyRetainedVerb Verb) (journalIndexes, error) {
 	indexes := newJournalIndexes()
 	stateSequence := uint64(0)
 	hasState := false
@@ -475,7 +476,7 @@ func buildJournalIndexes(rows []journalRow) (journalIndexes, error) {
 				key := completedMutationKey(row.Receipt.OperationID, row.Receipt.Verb, row.Receipt.FenceResource)
 				delete(indexes.released, key)
 				indexes.completed[key] = row
-				if journalRowRetained(row) {
+				if journalRowRetained(row, legacyRetainedVerb) {
 					indexes.liveCompleted[key] = row
 				}
 			}
@@ -490,13 +491,12 @@ func buildJournalIndexes(rows []journalRow) (journalIndexes, error) {
 	return indexes, nil
 }
 
-func journalRowRetained(row journalRow) bool {
+func journalRowRetained(row journalRow, legacyRetainedVerb Verb) bool {
 	if row.RetainUntilRelease != nil {
 		return *row.RetainUntilRelease
 	}
-	// Before the retention field existed, SSH stage results were the one
-	// completed-mutation authority consumed outside replay history.
-	return row.Receipt != nil && row.Receipt.Verb == VerbSSHStage && row.Response != nil && row.Response.OK
+	// Older installations may name the one verb retained before the field existed.
+	return legacyRetainedVerb != "" && row.Receipt != nil && row.Receipt.Verb == legacyRetainedVerb && row.Response != nil && row.Response.OK
 }
 
 func (j *FileJournal) installRows(rows []journalRow, indexes journalIndexes, fileBytes int64) {
@@ -512,7 +512,7 @@ func (j *FileJournal) installRows(rows []journalRow, indexes journalIndexes, fil
 	j.fileBytes = fileBytes
 }
 
-func (j *FileJournal) Begin(request Request, peer PeerIdentity, requestDigest string, now time.Time) (*Response, *Receipt, error) {
+func (j *FileJournal) Begin(request Request, peerRevision string, requestDigest string, now time.Time) (*Response, *Receipt, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if replay, ok := j.replays[request.IdempotencyKey]; ok {
@@ -532,7 +532,7 @@ func (j *FileJournal) Begin(request Request, peer PeerIdentity, requestDigest st
 	if maximum := j.fences[request.Fence.Resource]; request.Fence.Sequence <= maximum {
 		return nil, nil, Failure(CodeFence, "broker fencing sequence is stale")
 	}
-	receipt := j.newMutationReceiptLocked(request, peer.Revision, now)
+	receipt := j.newMutationReceiptLocked(request, peerRevision, now)
 	activeReceipt := *receipt
 	row := journalRow{Schema: 1, Phase: "active", IdempotencyKey: request.IdempotencyKey,
 		RequestDigest: requestDigest, FenceResource: request.Fence.Resource, FenceSequence: request.Fence.Sequence,
@@ -583,7 +583,7 @@ func (j *FileJournal) commitLocked(request Request, receipt *Receipt, response R
 	receipt.ReceiptDigest = receiptDigest(*receipt)
 	response.Receipt = receipt
 	responseCopy.Receipt = receipt
-	requestDigest := Digest(append(canonicalRequestAuthority(request), request.Payload...))
+	requestDigest := RequestDigest(request)
 	row := journalRow{Schema: 1, Phase: "complete", IdempotencyKey: request.IdempotencyKey,
 		RequestDigest: requestDigest, FenceResource: request.Fence.Resource, FenceSequence: request.Fence.Sequence,
 		StartedAt: receipt.StartedAt, Response: &responseCopy, Receipt: receipt, Payload: payload}
@@ -668,7 +668,7 @@ func (j *FileJournal) append(row journalRow, reserveBytes int, reserveRows int) 
 		operationErr := errors.Join(writeErr, syncErr, closeErr, directoryErr)
 		return errors.Join(operationErr, j.reloadAfterWriteFailure())
 	}
-	indexes, err := buildJournalIndexes(candidate)
+	indexes, err := buildJournalIndexes(candidate, j.legacyRetainedVerb)
 	if err != nil {
 		return err
 	}
@@ -696,7 +696,7 @@ func (j *FileJournal) reloadAfterWriteFailure() error {
 }
 
 func (j *FileJournal) compact(candidate []journalRow, requiredIndex, reserveBytes, reserveRows int) error {
-	keep, indexes, encoded, err := retainedJournalProjection(candidate, requiredIndex, reserveBytes, reserveRows)
+	keep, indexes, encoded, err := retainedJournalProjection(candidate, requiredIndex, reserveBytes, reserveRows, j.legacyRetainedVerb)
 	if err != nil {
 		return err
 	}
@@ -746,8 +746,8 @@ func (j *FileJournal) compact(candidate []journalRow, requiredIndex, reserveByte
 	return nil
 }
 
-func retainedJournalProjection(rows []journalRow, requiredIndex, reserveBytes, reserveRows int) ([]journalRow, journalIndexes, []byte, error) {
-	indexes, err := buildJournalIndexes(rows)
+func retainedJournalProjection(rows []journalRow, requiredIndex, reserveBytes, reserveRows int, legacyRetainedVerb Verb) ([]journalRow, journalIndexes, []byte, error) {
+	indexes, err := buildJournalIndexes(rows, legacyRetainedVerb)
 	if err != nil {
 		return nil, journalIndexes{}, nil, err
 	}
@@ -835,7 +835,7 @@ func retainedJournalProjection(rows []journalRow, requiredIndex, reserveBytes, r
 	if output.Len()+reserveBytes > maxJournalFileBytes || len(keep)+reserveRows > maxJournalRows {
 		return nil, journalIndexes{}, nil, errors.New("broker compacted journal exceeds its bounded contract")
 	}
-	keptIndexes, err := buildJournalIndexes(keep)
+	keptIndexes, err := buildJournalIndexes(keep, legacyRetainedVerb)
 	if err != nil {
 		return nil, journalIndexes{}, nil, err
 	}
@@ -864,4 +864,9 @@ func canonicalRequestAuthority(request Request) []byte {
 	copy.Payload = nil
 	data, _ := json.Marshal(copy)
 	return data
+}
+
+// RequestDigest includes the canonical authority envelope and its exact payload.
+func RequestDigest(request Request) string {
+	return Digest(append(canonicalRequestAuthority(request), request.Payload...))
 }

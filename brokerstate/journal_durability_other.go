@@ -1,6 +1,6 @@
 //go:build !linux
 
-package privilegedbroker
+package brokerstate
 
 // Privileged journal production is Linux-only. Other targets retain the same
 // serialized state machine for portable regression tests; their host

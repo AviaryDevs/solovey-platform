@@ -1,4 +1,4 @@
-package privilegedbroker
+package brokerstate
 
 import (
 	"bytes"
@@ -55,7 +55,7 @@ func TestCompactionPersistsDormantFenceOutsidePrunableHistory(t *testing.T) {
 		rows = append(rows, testCompletedJournalRow(uint64(index), fmt.Sprintf("operation-b-%04d", index), fmt.Sprintf("idempotency-b-%04d", index),
 			Verb("deployment.test.apply"), "resource-b", uint64(index), json.RawMessage(`{"value":"b"}`), false, ""))
 	}
-	keep, _, encoded, err := retainedJournalProjection(rows, -1, 0, 0)
+	keep, _, encoded, err := retainedJournalProjection(rows, -1, 0, 0, legacyTestVerb)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestCompactionPersistsDormantFenceOutsidePrunableHistory(t *testing.T) {
 	stale.OperationID = "operation-a-stale"
 	stale.Fence.Resource = "resource-a"
 	staleDigest := Digest(append(canonicalRequestAuthority(stale), stale.Payload...))
-	if _, _, err := restarted.Begin(stale, PeerIdentity{Revision: Digest([]byte("peer"))}, staleDigest, now); publicCode(err) != CodeFence {
+	if _, _, err := restarted.Begin(stale, Digest([]byte("peer")), staleDigest, now); publicCode(err) != CodeFence {
 		t.Fatalf("dormant fence high-water was not enforced: %v", err)
 	}
 	fresh := stale
@@ -88,20 +88,21 @@ func TestCompactionPersistsDormantFenceOutsidePrunableHistory(t *testing.T) {
 	fresh.IdempotencyKey = "idempotency-a-fresh"
 	fresh.OperationID = "operation-a-fresh"
 	freshDigest := Digest(append(canonicalRequestAuthority(fresh), fresh.Payload...))
-	if _, receipt, err := restarted.Begin(fresh, PeerIdentity{Revision: Digest([]byte("peer"))}, freshDigest, now); err != nil || receipt == nil {
+	if _, receipt, err := restarted.Begin(fresh, Digest([]byte("peer")), freshDigest, now); err != nil || receipt == nil {
 		t.Fatalf("strictly newer dormant-resource fence was rejected: receipt=%#v err=%v", receipt, err)
 	}
 }
 
 func TestCompletedMutationAuthoritySurvivesCompactionUntilAtomicRelease(t *testing.T) {
-	stage := testCompletedJournalRow(1, "ssh-operation", "ssh-stage", VerbSSHStage, "ssh-managed-dropin", 1,
+	stage := testCompletedJournalRow(1, "ssh-operation", "ssh-stage", legacyTestVerb, "ssh-managed-dropin", 1,
 		json.RawMessage(`{"checkpoint":"root-owned"}`), true, "")
+	stage.RetainUntilRelease = nil // Original format, before an explicit retention field.
 	rows := []journalRow{stage}
 	for index := 2; index <= targetJournalRows+200; index++ {
 		rows = append(rows, testCompletedJournalRow(uint64(index), fmt.Sprintf("operation-%04d", index), fmt.Sprintf("idempotency-%04d", index),
 			Verb("deployment.test.apply"), "deployment", uint64(index), json.RawMessage(`{"value":"history"}`), false, ""))
 	}
-	_, _, encoded, err := retainedJournalProjection(rows, -1, 0, 0)
+	_, _, encoded, err := retainedJournalProjection(rows, -1, 0, 0, legacyTestVerb)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,15 +114,15 @@ func TestCompletedMutationAuthoritySurvivesCompactionUntilAtomicRelease(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := journal.CompletedMutation("ssh-operation", VerbSSHStage, "ssh-managed-dropin"); err != nil {
+	if _, err := journal.CompletedMutation("ssh-operation", legacyTestVerb, "ssh-managed-dropin"); err != nil {
 		t.Fatalf("live completed mutation was pruned: %v", err)
 	}
-	release := testCompletedJournalRow(uint64(targetJournalRows+201), "ssh-operation", "ssh-restore", VerbSSHRestore, "ssh-managed-dropin", 5,
-		json.RawMessage(`{"restored":true}`), false, VerbSSHStage)
+	release := testCompletedJournalRow(uint64(targetJournalRows+201), "ssh-operation", "ssh-restore", "ssh.dropin.restore", "ssh-managed-dropin", 5,
+		json.RawMessage(`{"restored":true}`), false, legacyTestVerb)
 	if err := journal.append(release, 0, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := journal.CompletedMutation("ssh-operation", VerbSSHStage, "ssh-managed-dropin"); err == nil {
+	if _, err := journal.CompletedMutation("ssh-operation", legacyTestVerb, "ssh-managed-dropin"); err == nil {
 		t.Fatal("released completed mutation remained queryable")
 	}
 	if err := journal.compact(journal.rows, -1, 0, 0); err != nil {
@@ -131,11 +132,11 @@ func TestCompletedMutationAuthoritySurvivesCompactionUntilAtomicRelease(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := restarted.CompletedMutation("ssh-operation", VerbSSHStage, "ssh-managed-dropin"); err == nil {
+	if _, err := restarted.CompletedMutation("ssh-operation", legacyTestVerb, "ssh-managed-dropin"); err == nil {
 		t.Fatal("released completed mutation returned after compaction/restart")
 	}
 	for _, row := range restarted.rows {
-		if row.Phase == "complete" && row.Receipt != nil && row.Receipt.OperationID == "ssh-operation" && row.Receipt.Verb == VerbSSHStage {
+		if row.Phase == "complete" && row.Receipt != nil && row.Receipt.OperationID == "ssh-operation" && row.Receipt.Verb == legacyTestVerb {
 			t.Fatal("released completed mutation was not prunable")
 		}
 	}
@@ -161,7 +162,7 @@ func TestInterruptedFinalRowsRecoverEveryCompletePrefixCut(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			for cut := 0; cut < len(fixture.final); cut++ {
 				data := append(append([]byte(nil), fixture.prefix...), fixture.final[:cut]...)
-				loaded, err := parseJournal(data, true)
+				loaded, err := parseJournal(data, true, legacyTestVerb)
 				if err != nil {
 					t.Fatalf("cut %d/%d rejected: %v", cut, len(fixture.final), err)
 				}
@@ -189,10 +190,10 @@ func TestInterruptedFinalRowsRecoverEveryCompletePrefixCut(t *testing.T) {
 			}
 		})
 	}
-	if _, err := parseJournal(append(append([]byte(nil), priorLine...), []byte("{\"schema\":1}\n")...), true); err == nil {
+	if _, err := parseJournal(append(append([]byte(nil), priorLine...), []byte("{\"schema\":1}\n")...), true, legacyTestVerb); err == nil {
 		t.Fatal("malformed newline-terminated row was accepted")
 	}
-	if _, err := parseJournal(append(append(append([]byte(nil), priorLine...), '\n'), activeLine...), true); err == nil {
+	if _, err := parseJournal(append(append(append([]byte(nil), priorLine...), '\n'), activeLine...), true, legacyTestVerb); err == nil {
 		t.Fatal("empty committed non-tail row was accepted")
 	}
 }
@@ -234,7 +235,7 @@ func TestCompletedCompactionTemporaryIsPromotedWhenMainNameIsAbsent(t *testing.T
 	root := testJournalRoot(t)
 	rows := []journalRow{testCompletedJournalRow(7, "operation-seven", "idempotency-seven", Verb("deployment.test.apply"),
 		"deployment", 77, json.RawMessage(`{"value":"published"}`), false, "")}
-	_, _, encoded, err := retainedJournalProjection(rows, -1, 0, 0)
+	_, _, encoded, err := retainedJournalProjection(rows, -1, 0, 0, legacyTestVerb)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,14 +267,14 @@ func TestJournalFilesystemFaultsKeepDiskAndLiveIndexesAligned(t *testing.T) {
 	t.Run("root create", func(t *testing.T) {
 		for _, fault := range []string{"mkdir", "parent-sync"} {
 			t.Run(fault, func(t *testing.T) {
-				root := filepath.Join(t.TempDir(), "solovey-ui-broker")
+				root := filepath.Join(t.TempDir(), "test-broker")
 				fs := realJournalFilesystem()
 				if fault == "mkdir" {
 					fs.mkdir = func(string, os.FileMode) error { return errors.New("injected root create failure") }
 				} else {
 					fs.syncDirectory = func(string) error { return errors.New("injected parent sync failure") }
 				}
-				if _, err := openFileJournal(root, "boot", fs, false); err == nil {
+				if _, err := openFileJournal(testLayout(root, "boot"), fs, false); err == nil {
 					t.Fatalf("%s fault was acknowledged", fault)
 				}
 			})
@@ -313,7 +314,7 @@ func TestJournalFilesystemFaultsKeepDiskAndLiveIndexesAligned(t *testing.T) {
 				now := time.Unix(1_900_000_000, 0).UTC()
 				request := brokerMutationRequest(t, now, 1, "fault-idempotency")
 				digest := Digest(append(canonicalRequestAuthority(request), request.Payload...))
-				if _, _, err := journal.Begin(request, PeerIdentity{Revision: Digest([]byte("peer"))}, digest, now); err == nil {
+				if _, _, err := journal.Begin(request, Digest([]byte("peer")), digest, now); err == nil {
 					t.Fatalf("%s fault was acknowledged", fault)
 				}
 				restarted, err := openTestJournal(root, "restart")
@@ -420,7 +421,7 @@ func journalFilesystemWithFileFault(fs journalFilesystem, target, fault string) 
 
 func testJournalRoot(t *testing.T) string {
 	t.Helper()
-	root := filepath.Join(t.TempDir(), "solovey-ui-broker")
+	root := filepath.Join(t.TempDir(), "test-broker")
 	if err := os.Mkdir(root, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +429,7 @@ func testJournalRoot(t *testing.T) string {
 }
 
 func newTestFileJournal(root, bootID string) *FileJournal {
-	journal := &FileJournal{root: root, path: filepath.Join(root, journalFileName), bootID: bootID, fs: realJournalFilesystem()}
+	journal := &FileJournal{root: root, path: filepath.Join(root, journalFileName), bootID: bootID, legacyRetainedVerb: legacyTestVerb, fs: realJournalFilesystem()}
 	journal.installRows(nil, newJournalIndexes(), 0)
 	return journal
 }
@@ -457,7 +458,7 @@ func testJournalPair(sequence uint64, operationID, idempotency string, verb Verb
 	completeReceipt.Outcome = "succeeded"
 	completeReceipt.CompletedAt = int64(sequence) + 1
 	completeReceipt.PreviousDigest = activeReceipt.ReceiptDigest
-	responseAuthority := Response{ProtocolVersion: ProtocolVersion, CapabilityRevision: CapabilityRevision, RequestID: completeReceipt.RequestID,
+	responseAuthority := Response{ProtocolVersion: ProtocolVersion, CapabilityRevision: testCapabilityRevision, RequestID: completeReceipt.RequestID,
 		OperationID: operationID, Verb: verb, OK: true, PayloadDigest: Digest(payload)}
 	encoded, _ := json.Marshal(responseAuthority)
 	completeReceipt.ResponseDigest = Digest(append(encoded, payload...))
@@ -510,3 +511,76 @@ func assertJournalDiskLiveEqual(t *testing.T, live, reopened *FileJournal) {
 }
 
 var _ io.Writer = (*faultJournalFile)(nil)
+
+const (
+	legacyTestVerb         Verb = "ssh.dropin.stage"
+	testCapabilityRevision      = "broker-capabilities-1.3"
+)
+
+func testLayout(root, bootID string) Layout {
+	return Layout{Root: root, DirectoryName: "test-broker", BootID: bootID, LegacyRetainedVerb: legacyTestVerb, VerifyOwner: func(string) error { return nil }}
+}
+
+func brokerMutationRequest(t *testing.T, now time.Time, sequence uint64, idempotency string) Request {
+	t.Helper()
+	payload, payloadDigest, err := MarshalPayload(struct {
+		Value string `json:"value"`
+	}{"ok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Request{ProtocolVersion: ProtocolVersion, CapabilityRevision: testCapabilityRevision, BootID: "boot", Role: "panel",
+		Verb: "deployment.test.apply", RequestID: "request-one", OperationID: "operation-one", IdempotencyKey: idempotency,
+		Fence:      Fence{Resource: "deployment", Sequence: sequence, Token: Digest([]byte("token"))},
+		DeadlineAt: now.Add(time.Minute).UnixMilli(), Payload: payload, PayloadDigest: payloadDigest}
+}
+
+func publicCode(err error) ErrorCode {
+	code, _ := PublicFailure(err)
+	return code
+}
+
+func openTestJournal(root, bootID string) (*FileJournal, error) {
+	return openFileJournal(testLayout(root, bootID), realJournalFilesystem(), false)
+}
+
+func BenchmarkBrokerJournalReplayLookup(b *testing.B) {
+	now := time.Unix(1_900_000_000, 0).UTC()
+	request := benchmarkMutationRequest(now)
+	digest := Digest(append(canonicalRequestAuthority(request), request.Payload...))
+	journal := &FileJournal{replays: map[string]replayRecord{"benchmark": {requestDigest: digest, response: Response{OK: true}}},
+		fences: make(map[string]uint64), unresolved: make(map[string]Receipt)}
+	b.ReportAllocs()
+	for b.Loop() {
+		response, _, err := journal.Begin(request, "", digest, now)
+		if err != nil || response == nil || !response.Replay {
+			b.Fatal("replay lookup failed")
+		}
+	}
+}
+
+func benchmarkMutationRequest(now time.Time) Request {
+	payload, payloadDigest, _ := MarshalPayload(struct {
+		Value string `json:"value"`
+	}{"ok"})
+	return Request{ProtocolVersion: ProtocolVersion, CapabilityRevision: testCapabilityRevision, BootID: "boot", Role: "panel",
+		Verb: "deployment.benchmark.apply", RequestID: "request-benchmark", OperationID: "operation-benchmark", IdempotencyKey: "benchmark",
+		Fence: Fence{Resource: "deployment", Sequence: 1, Token: Digest([]byte("token"))}, DeadlineAt: now.Add(time.Minute).UnixMilli(),
+		Payload: payload, PayloadDigest: payloadDigest}
+}
+
+func TestJournalRetentionProjectionIsBoundedAndKeepsNewestAuthority(t *testing.T) {
+	rows := make([]journalRow, 0, maxJournalRows+17)
+	for index := 1; index <= maxJournalRows+17; index++ {
+		rows = append(rows, testCompletedJournalRow(uint64(index), fmt.Sprintf("retention-operation-%04d", index), fmt.Sprintf("retention-idempotency-%04d", index),
+			Verb("deployment.test.apply"), "deployment", uint64(index), json.RawMessage(`{"value":"ok"}`), false, ""))
+	}
+	kept, _, _, err := retainedJournalProjection(rows, -1, 0, 0, legacyTestVerb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) > targetJournalRows || kept[0].Phase != "authority" || kept[0].Authority.Fences["deployment"] != maxJournalRows+17 ||
+		kept[len(kept)-1].Receipt.FenceSequence != uint64(maxJournalRows+17) {
+		t.Fatalf("retention projection=%d state=%#v last=%#v", len(kept), kept[0], kept[len(kept)-1])
+	}
+}
