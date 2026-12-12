@@ -1,18 +1,17 @@
 //go:build linux
 
-package hostsurface
+package listenerevidence
 
 import (
 	"context"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
-	"time"
 
+	hostfacts "github.com/AviaryDevs/solovey-host/componenthost/hostsurface"
 	processevidence "github.com/AviaryDevs/solovey-platform/processevidence"
-	hostfacts "github.com/AviaryDevs/solovey-ui/componenthost/hostsurface"
-	hostresources "github.com/AviaryDevs/solovey-ui/componenthost/resources"
 )
 
 func TestParseProcNetExcludesConnectedUDPClientPorts(t *testing.T) {
@@ -35,7 +34,7 @@ func TestObservePlatformProjectsRealProcSocketProcessEvidence(t *testing.T) {
 	defer listener.Close()
 	port := uint16(listener.Addr().(*net.TCPAddr).Port)
 
-	snapshot, err := observePlatform(context.Background(), hostfacts.DefaultLimits())
+	snapshot, err := ObserveInventory(context.Background(), hostfacts.DefaultLimits())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,12 +50,26 @@ func TestObservePlatformProjectsRealProcSocketProcessEvidence(t *testing.T) {
 		t.Fatalf("real listener process projection was not found: port=%d observed=%#v", port, observed)
 	}
 	process := observed.Processes[0]
-	if process.PID != os.Getpid() || process.ProviderRevision != processevidence.RevisionV2 || !completeProcessEvidence(process) {
+	start, startErr := strconv.ParseUint(process.StartTime, 10, 64)
+	if process.PID != os.Getpid() || process.ParentPID < 0 || process.SessionID < 0 || startErr != nil || start == 0 ||
+		process.Executable == "" || process.ExeDevice == 0 || process.ExeInode == 0 || process.UID != os.Getuid() || process.GID != os.Getgid() ||
+		process.ProviderRevision != processevidence.RevisionV2 || len(process.EvidenceRevision) != 64 {
 		t.Fatalf("real /proc process projection is incomplete: %#v", process)
 	}
+}
 
-	result := Normalize(PlatformSnapshot{Sockets: []RawSocket{*observed}}, hostresources.ResourceSnapshot{}, time.Now().UTC())
-	if len(result.Facts) != 1 || result.Facts[0].Classification != hostfacts.ClassificationLocalOnly || result.Facts[0].ConfidenceBP != 9000 || result.Facts[0].Process.EvidenceRevision != process.EvidenceRevision {
-		t.Fatalf("real process projection did not survive owner normalization: %#v", result)
+func TestSocketTableInventoryAndProofKeepSeparateAdmission(t *testing.T) {
+	data := []byte(strings.Join([]string{
+		"sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode",
+		"0: 0100007F:01BB 00000000:0000 0A 0:0 0:0 0 1000 0 101",
+		"1: 0000000000000000FFFF00000100007F:01BB 00000000:0000 0A 0:0 0:0 0 1000 0 102",
+	}, "\n"))
+	inventory := parseProcNet(data, hostfacts.NetworkTCP, hostfacts.FamilyIPv4)
+	if len(inventory) != 2 || inventory[0].Bind != "127.0.0.1" || inventory[1].Inode != "102" {
+		t.Fatalf("unexpected listener inventory: %#v", inventory)
+	}
+	proof, err := parseSocketTable(data, hostfacts.NetworkTCP, hostfacts.FamilyIPv4, nil)
+	if err != nil || len(proof) != 1 || proof[0].Bind != "127.0.0.1" || proof[0].Inode != "101" {
+		t.Fatalf("unexpected listener proof: %#v (%v)", proof, err)
 	}
 }

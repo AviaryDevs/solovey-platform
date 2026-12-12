@@ -1,14 +1,13 @@
 //go:build linux
 
-package hostsurface
+package listenerevidence
 
 import (
 	"bufio"
+	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"io"
-	"net/netip"
 	"os"
 	"sort"
 	"strconv"
@@ -18,7 +17,9 @@ import (
 	processevidence "github.com/AviaryDevs/solovey-platform/processevidence"
 )
 
-func observePlatform(ctx context.Context, limits hostfacts.Limits) (PlatformSnapshot, error) {
+// ObserveInventory collects best-effort socket evidence without granting
+// process or listener authority. Use ObserveProcessSockets for a process proof.
+func ObserveInventory(ctx context.Context, limits hostfacts.Limits) (PlatformSnapshot, error) {
 	result := PlatformSnapshot{}
 	remaining := limits.MaxDecodedBytes
 	for _, spec := range []struct {
@@ -87,7 +88,7 @@ func readBounded(path string, limit int64) ([]byte, int64, error) {
 
 func parseProcNet(data []byte, network hostfacts.Network, family hostfacts.Family) []RawSocket {
 	result := []RawSocket{}
-	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	scanner := bufio.NewScanner(bytes.NewReader(data))
 	first := true
 	for scanner.Scan() {
 		if first {
@@ -95,64 +96,13 @@ func parseProcNet(data []byte, network hostfacts.Network, family hostfacts.Famil
 			continue
 		}
 		fields := strings.Fields(scanner.Text())
-		if len(fields) < 10 {
+		address, port, ok := parseProcListener(fields, network, family, false)
+		if !ok {
 			continue
 		}
-		if network == hostfacts.NetworkTCP && fields[3] != "0A" {
-			continue
-		}
-		if network == hostfacts.NetworkUDP && !procRemoteUnspecified(fields[2]) {
-			// Connected UDP client sockets use transient local ports and are not
-			// listener surfaces. Retaining them would create churned IDs and could
-			// crowd real listeners out of the bounded inventory.
-			continue
-		}
-		address, port, ok := parseProcAddress(fields[1], family)
-		if !ok || port == 0 {
-			continue
-		}
-		result = append(result, RawSocket{Network: network, Family: family, Bind: address, Port: port, Protocol: string(network), Inode: fields[9]})
+		result = append(result, RawSocket{Network: network, Family: family, Bind: address.Unmap().String(), Port: port, Protocol: string(network), Inode: fields[9]})
 	}
 	return result
-}
-
-func procRemoteUnspecified(value string) bool {
-	parts := strings.Split(value, ":")
-	if len(parts) != 2 || strings.Trim(parts[0], "0") != "" {
-		return false
-	}
-	port, err := strconv.ParseUint(parts[1], 16, 16)
-	return err == nil && port == 0
-}
-
-func parseProcAddress(value string, family hostfacts.Family) (string, uint16, bool) {
-	parts := strings.Split(value, ":")
-	if len(parts) != 2 {
-		return "", 0, false
-	}
-	port64, err := strconv.ParseUint(parts[1], 16, 16)
-	if err != nil {
-		return "", 0, false
-	}
-	raw, err := hex.DecodeString(parts[0])
-	if err != nil {
-		return "", 0, false
-	}
-	if family == hostfacts.FamilyIPv4 && len(raw) == 4 {
-		raw[0], raw[3] = raw[3], raw[0]
-		raw[1], raw[2] = raw[2], raw[1]
-	}
-	if family == hostfacts.FamilyIPv6 && len(raw) == 16 {
-		for i := 0; i < 16; i += 4 {
-			raw[i], raw[i+3] = raw[i+3], raw[i]
-			raw[i+1], raw[i+2] = raw[i+2], raw[i+1]
-		}
-	}
-	addr, ok := netip.AddrFromSlice(raw)
-	if !ok {
-		return "", 0, false
-	}
-	return addr.Unmap().String(), uint16(port64), true
 }
 
 func socketOwners(ctx context.Context, sockets []RawSocket, maxPIDs int) (map[string][]RawProcess, bool) {

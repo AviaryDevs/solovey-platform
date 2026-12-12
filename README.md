@@ -22,3 +22,7 @@ that no longer belongs to this host. The caller supplies the fallback warning.
 `dnsevidence` observes multicast interface eligibility and ownership of the
 local resolve1 bus name. Callers use those facts to validate selected DNS
 transports.
+
+`listenerevidence.ObserveInventory` returns a best-effort Linux socket and
+process snapshot within a Host observation budget. Its results are not a
+process-specific ownership proof and cannot grant operation authority.
