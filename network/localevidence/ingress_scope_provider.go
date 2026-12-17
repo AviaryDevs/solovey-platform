@@ -1,4 +1,6 @@
-package resourceinventory
+// Package localevidence reads local interfaces and projects their evidence
+// without inferring public reachability, egress, or forwarding authority.
+package localevidence
 
 import (
 	"context"
@@ -10,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	hostresources "github.com/AviaryDevs/solovey-ui/componenthost/resources"
+	hostresources "github.com/AviaryDevs/solovey-host/componenthost/resources"
 )
 
 const hostIngressScopeProviderIDV1 = "host-network"
@@ -92,6 +94,7 @@ func (p *HostIngressScopeProviderV1) ForwardedIngressScopesV1(ctx context.Contex
 			if virtual {
 				reasons = append(reasons, "VIRTUAL_INTERFACE_PROVIDER_REQUIRED")
 			}
+			// Retain the original revision namespace for existing references.
 			interfaceRevision := hostresources.Revision(struct {
 				Schema, Name, MAC string
 				Index             int

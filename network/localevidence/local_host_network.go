@@ -1,4 +1,4 @@
-package resourceinventory
+package localevidence
 
 import (
 	"context"
@@ -11,8 +11,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	hostresources "github.com/AviaryDevs/solovey-host/componenthost/resources"
 	identity "github.com/AviaryDevs/solovey-host/networkidentity"
-	hostresources "github.com/AviaryDevs/solovey-ui/componenthost/resources"
 )
 
 type interfaceObservation struct {

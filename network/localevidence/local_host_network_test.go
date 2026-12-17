@@ -1,4 +1,4 @@
-package resourceinventory
+package localevidence
 
 import (
 	"bytes"
@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
+	hostresources "github.com/AviaryDevs/solovey-host/componenthost/resources"
 	identity "github.com/AviaryDevs/solovey-host/networkidentity"
-	hostresources "github.com/AviaryDevs/solovey-ui/componenthost/resources"
 )
 
 type networkFixtureAddress string
@@ -149,7 +149,15 @@ func TestLocalHostNetworkUnknownPartialBoundsAndCancellation(t *testing.T) {
 func TestLocalHostNetworkConfiguredInputsRemainInputs(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	provider := networkFixture(now, nil, nil)
-	resource := listenerFromSettings(listenerSettings{id: "core:panel:web", kind: "panel_web", listen: "192.168.1.2", port: 443, domain: "panel.example", fallback: hostresources.CapabilityYes})
+	resource := hostresources.ProtectableResource{
+		ID: "core:panel:web", Kind: "panel_web", Owner: "core", Source: "settings", Protocol: "http", Listen: "192.168.1.2", Port: 443,
+		Capabilities: hostresources.ProtectableResourceCapabilities{
+			ConfigRevision: hostresources.Revision("configured-fixture"), PublicHostnames: []string{"panel.example"},
+		},
+	}
+	resource.Identity = hostresources.LocalConfiguredIdentity(hostresources.ConfiguredResource{
+		ID: resource.ID, Owner: resource.Owner, Source: resource.Source, Revision: resource.Capabilities.ConfigRevision,
+	})
 	resource.AdvertisedEndpoints = []hostresources.AdvertisedEndpoint{{ID: "explicit", HostnameOrIP: "vpn.example", Port: 8443, Network: hostresources.NetworkTCP}}
 	resources := hostresources.ResourceSnapshot{GeneratedAt: now.Unix(), Resources: []hostresources.ProtectableResource{resource}}
 	before, _ := json.Marshal(resources)
@@ -205,8 +213,8 @@ func TestLocalHostNetworkActualInterfaceRead(t *testing.T) {
 }
 
 func TestLocalHostNetworkKeepsLegacyIngressIdentity(t *testing.T) {
-	// Frozen pre-F3 hash inputs at main 85957e60: family-specific masked
-	// address list, interface name/index/MAC/flags, and unchanged scope key.
+	// Legacy scope revisions include the masked addresses for each family
+	// and the interface name, index, MAC, and flags.
 	now := time.Unix(1_800_000_000, 0)
 	provider := networkFixture(now, []net.Interface{{Index: 2, Name: "eth0", Flags: net.FlagUp}}, map[int][]string{2: {"192.168.1.2/24"}})
 	facts, err := provider.ForwardedIngressScopesV1(t.Context(), now)
