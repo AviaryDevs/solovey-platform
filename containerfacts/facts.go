@@ -1,156 +1,49 @@
-package deployment
+// Package containerfacts reads local Linux process and mount observations.
+// The facts do not attest the container engine or grant operation authority.
+package containerfacts
 
 import (
 	"bufio"
-	"context"
+	"bytes"
 	"errors"
+	"io"
 	"os"
-	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
-	"time"
 
-	domain "github.com/AviaryDevs/solovey-ui/internal/deployment"
+	"github.com/AviaryDevs/solovey-platform/mountevidence"
 )
 
-type DockerProvider struct{ now func() time.Time }
+const maxProcessFactBytes = 64 << 10
 
-type dockerRuntimeFacts struct {
-	NoNewPrivileges       bool     `json:"noNewPrivileges"`
-	EffectiveCapabilities []string `json:"effectiveCapabilities"`
-	RootReadOnly          bool     `json:"rootReadOnly"`
-	DataWritable          bool     `json:"dataWritable"`
-	CertificateWritable   bool     `json:"certificateWritable"`
-	TemporaryTmpfs        bool     `json:"temporaryTmpfs"`
-	RuntimeTmpfs          bool     `json:"runtimeTmpfs"`
-	TUNDevice             bool     `json:"tunDevice"`
-	UserNamespace         string   `json:"userNamespace"`
-	NetworkMode           string   `json:"networkMode"`
-	EngineMode            string   `json:"engineMode"`
+type Facts struct {
+	UID, GID              int
+	NoNewPrivileges       bool
+	EffectiveCapabilities uint64
+	CapabilitiesKnown     bool
+	Mounts                mountevidence.ExactMountOptions
+	TUNDevice             bool
+	UserNamespace         string
 }
 
-func NewDockerProvider() *DockerProvider { return &DockerProvider{now: time.Now} }
-
-func init() {
-	registerRuntimeProvider("docker", func() Provider { return NewDockerProvider() })
-}
-
-func (*DockerProvider) ProviderID() string { return "local-docker-posture/v1" }
-func (*DockerProvider) UpdateLifecycle() UpdateLifecycle {
-	return UpdateLifecycleOperatorManaged
-}
-
-func (*DockerProvider) UpdatePresentation() UpdatePresentation {
-	return UpdatePresentation{LegacyMode: "docker-operator-managed",
-		LegacyReasonCodes: []string{"docker_runtime_operator_managed", "docker_socket_not_used"}}
-}
-
-func (*DockerProvider) BrokerPresentation(context.Context) BrokerPresentation {
-	return BrokerPresentation{Transport: "external-container-operator", PeerPosture: "broker_unavailable"}
-}
-
-func (*DockerProvider) Capabilities(context.Context) domain.Capabilities {
-	result := domain.Capabilities{Observe: domain.Available, Doctor: domain.Available, Migrate: domain.Unavailable,
-		Rollback: domain.Unavailable, Reasons: []string{"docker_profile_changes_require_operator_recreate"}}
-	result.Revision = domain.Revision(result)
-	return result
-}
-
-func (p *DockerProvider) Observe(context.Context) (domain.Posture, error) {
-	profileID := domain.ProfileID(strings.TrimSpace(os.Getenv("SOLOVEY_DEPLOYMENT_PROFILE")))
-	profile, ok := domain.Lookup(profileID)
-	if !ok || profile.Runtime != domain.RuntimeDocker || !DetectedDocker() {
-		return domain.Posture{}, ErrProviderUnavailable
-	}
-	executable, err := os.Executable()
-	if err != nil {
-		return domain.Posture{}, err
-	}
-	info, err := os.Stat(executable)
-	if err != nil {
-		return domain.Posture{}, err
-	}
-	status, err := os.ReadFile("/proc/self/status")
-	if err != nil && runtime.GOOS == "linux" {
-		return domain.Posture{}, err
-	}
-	mountInfo, err := os.ReadFile("/proc/self/mountinfo")
-	if err != nil && runtime.GOOS == "linux" {
-		return domain.Posture{}, err
-	}
-	uidMap, _ := os.ReadFile("/proc/self/uid_map")
-	_, tunErr := os.Stat("/dev/net/tun")
-	facts, reasons := projectDockerRuntime(profileID, os.Geteuid(), os.Getegid(), status, mountInfo, uidMap, tunErr == nil)
-	dataRevision, err := localDirectoryRevision(os.Getenv("SUI_DB_FOLDER"))
-	if err != nil {
-		return domain.Posture{}, err
-	}
-	now := time.Now().UTC().Truncate(time.Second)
-	if p != nil && p.now != nil {
-		now = p.now().UTC().Truncate(time.Second)
-	}
-	posture := domain.Posture{Schema: domain.SchemaV1, Profile: profileID, InstalledProfile: profileID, ActiveProfile: profileID, Runtime: domain.RuntimeDocker,
-		PanelUID: uint32(maxInt(os.Geteuid(), 0)), PanelGID: uint32(maxInt(os.Getegid(), 0)), PanelRoot: os.Geteuid() == 0,
-		ServiceRevision: domain.Revision(struct {
-			Path string
-			Size int64
-			Mode uint32
-		}{filepath.Base(executable), info.Size(), uint32(info.Mode().Perm())}), DataRevision: dataRevision,
-		HardeningRevision: domain.Revision(facts), ObservedAt: now.Unix(), ExpiresAt: now.Add(2 * time.Minute).Unix(), Reasons: reasons}
-	// The panel intentionally has no docker.sock or daemon API. It can prove
-	// in-container hardening, but cannot attest daemon mode or host/bridge
-	// topology. Those remain explicit unknown facts until an operational
-	// inspector supplies current evidence.
-	if len(reasons) == 0 {
-		posture.VerifiedProfile = profileID
-	}
-	domain.SetPostureRevision(&posture)
-	return posture, nil
-}
-
-func (p *DockerProvider) Doctor(ctx context.Context) (domain.DoctorReport, error) {
-	posture, err := p.Observe(ctx)
-	capabilities := p.Capabilities(ctx)
-	report := domain.DoctorReport{Capabilities: capabilities, GeneratedAt: time.Now().UTC().Unix()}
-	if err != nil {
-		report.Findings = append(report.Findings, domain.Finding{Code: "docker_posture_unavailable", Severity: domain.SeverityCritical,
-			MessageKey: "deployment.doctor.dockerPostureUnavailable", Remediation: "set the packaged SOLOVEY_DEPLOYMENT_PROFILE value and recreate the container"})
-		return domain.FinalizeDoctor(report), nil
-	}
-	report.Posture = &posture
-	for _, reason := range posture.Reasons {
-		severity := domain.SeverityCritical
-		remediation := "restore the packaged container profile and recreate the container"
-		if reason == "docker_network_mode_unattested" || reason == "docker_engine_mode_unattested" {
-			severity = domain.SeverityWarning
-			remediation = "verify this fact from the operator-controlled Docker engine; the panel has no daemon control channel"
+func Parse(uid, gid int, status, mountInfo, uidMap []byte, tun bool) Facts {
+	properties := make(map[string]string)
+	scanner := bufio.NewScanner(bytes.NewReader(status))
+	for scanner.Scan() {
+		if key, value, found := strings.Cut(scanner.Text(), ":"); found {
+			properties[key] = strings.TrimSpace(value)
 		}
-		report.Findings = append(report.Findings, domain.Finding{Code: reason, Severity: severity,
-			MessageKey: "deployment.doctor." + reason, Remediation: remediation})
 	}
-	if posture.Profile == domain.DockerNetworkAdvanced {
-		report.Findings = append(report.Findings, domain.Finding{Code: "experimental_profile", Severity: domain.SeverityWarning,
-			MessageKey: "deployment.doctor.experimentalProfile", Remediation: "keep host-level recovery access before recreating the container"})
-	}
-	return domain.FinalizeDoctor(report), nil
+	bits, err := strconv.ParseUint(properties["CapEff"], 16, 64)
+	return Facts{UID: uid, GID: gid, NoNewPrivileges: properties["NoNewPrivs"] == "1",
+		EffectiveCapabilities: bits, CapabilitiesKnown: err == nil,
+		Mounts: mountevidence.ParseExactMountOptions(mountInfo), TUNDevice: tun, UserNamespace: userNamespaceMode(uidMap)}
 }
 
-func (*DockerProvider) Prepare(context.Context, FenceV1, domain.ProfileID) (string, error) {
-	return "", ErrProviderUnavailable
-}
-func (*DockerProvider) Apply(context.Context, FenceV1, domain.ProfileID, string) error {
-	return ErrProviderUnavailable
-}
-func (*DockerProvider) Verify(context.Context, FenceV1, domain.ProfileID, string) (domain.Posture, error) {
-	return domain.Posture{}, ErrProviderUnavailable
-}
-func (*DockerProvider) Rollback(context.Context, FenceV1, domain.ProfileID, string) (domain.Posture, error) {
-	return domain.Posture{}, ErrProviderUnavailable
-}
-
-func DetectedDocker() bool {
+// DockerCompatible reports the existing local Docker/OCI detection heuristic.
+// It neither connects to an engine nor certifies what started this process.
+func DockerCompatible() bool {
 	if runtime.GOOS != "linux" {
 		return false
 	}
@@ -159,123 +52,42 @@ func DetectedDocker() bool {
 			return true
 		}
 	}
-	data, _ := os.ReadFile("/proc/1/cgroup")
+	data, _ := readProc("/proc/1/cgroup", maxProcessFactBytes)
 	text := strings.ToLower(string(data))
 	return strings.Contains(text, "docker") || strings.Contains(text, "containerd") || strings.Contains(text, "podman")
 }
 
-func parseProcStatus(data []byte) map[string]string {
-	result := map[string]string{}
-	scanner := bufio.NewScanner(strings.NewReader(string(data)))
-	for scanner.Scan() {
-		parts := strings.SplitN(scanner.Text(), ":", 2)
-		if len(parts) == 2 {
-			result[parts[0]] = strings.TrimSpace(parts[1])
-		}
+func ObserveSelf() (Facts, error) {
+	if runtime.GOOS != "linux" {
+		return Facts{}, errors.New("Linux container facts are unavailable")
 	}
-	return result
-}
-
-func projectDockerRuntime(profile domain.ProfileID, uid, gid int, status, mountInfo, uidMap []byte, tun bool) (dockerRuntimeFacts, []string) {
-	properties := parseProcStatus(status)
-	capabilities := effectiveCapabilities(properties["CapEff"])
-	mounts := parseMountInfo(mountInfo)
-	facts := dockerRuntimeFacts{NoNewPrivileges: properties["NoNewPrivs"] == "1", EffectiveCapabilities: capabilities,
-		RootReadOnly: mountHas(mounts, "/", "ro", ""), DataWritable: mountHas(mounts, "/data", "rw", ""),
-		CertificateWritable: mountHas(mounts, "/cert", "rw", ""), TemporaryTmpfs: mountHas(mounts, "/tmp", "rw", "tmpfs"),
-		RuntimeTmpfs: mountHas(mounts, "/run/solovey-ui", "rw", "tmpfs"),
-		TUNDevice:    tun, UserNamespace: userNamespaceMode(uidMap), NetworkMode: "unattested", EngineMode: "unattested"}
-	reasons := make([]string, 0, 12)
-	if uid != 65532 || gid != 65532 {
-		reasons = append(reasons, "docker_process_identity_mismatch")
-	}
-	if !facts.NoNewPrivileges {
-		reasons = append(reasons, "docker_no_new_privileges_missing")
-	}
-	expectedCapabilities := []string{}
-	if profile == domain.DockerNetworkAdvanced {
-		expectedCapabilities = []string{"NET_ADMIN", "NET_BIND_SERVICE", "NET_RAW"}
-	}
-	if strings.Join(capabilities, ",") != strings.Join(expectedCapabilities, ",") {
-		reasons = append(reasons, "docker_capability_set_mismatch")
-	}
-	if !facts.RootReadOnly {
-		reasons = append(reasons, "docker_root_filesystem_writable")
-	}
-	if !facts.DataWritable || !facts.CertificateWritable {
-		reasons = append(reasons, "docker_bound_write_scope_mismatch")
-	}
-	if !facts.TemporaryTmpfs || !facts.RuntimeTmpfs {
-		reasons = append(reasons, "docker_tmpfs_mismatch")
-	}
-	if profile == domain.DockerNetworkAdvanced && !tun {
-		reasons = append(reasons, "docker_tun_device_missing")
-	}
-	if facts.UserNamespace == "unknown" {
-		reasons = append(reasons, "docker_user_namespace_unattested")
-	}
-	reasons = append(reasons, "docker_network_mode_unattested", "docker_engine_mode_unattested")
-	return facts, reasons
-}
-
-type mountFact struct {
-	Options map[string]bool
-	FSType  string
-}
-
-func parseMountInfo(data []byte) map[string]mountFact {
-	result := make(map[string]mountFact)
-	for _, line := range strings.Split(string(data), "\n") {
-		fields := strings.Fields(line)
-		separator := -1
-		for index, field := range fields {
-			if field == "-" {
-				separator = index
-				break
-			}
-		}
-		if len(fields) < 6 || separator < 0 || separator+1 >= len(fields) {
-			continue
-		}
-		path := decodeMountField(fields[4])
-		options := make(map[string]bool)
-		for _, option := range strings.Split(fields[5], ",") {
-			options[option] = true
-		}
-		result[path] = mountFact{Options: options, FSType: fields[separator+1]}
-	}
-	return result
-}
-
-func decodeMountField(value string) string {
-	replacer := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
-	return replacer.Replace(value)
-}
-
-func mountHas(mounts map[string]mountFact, path, option, fsType string) bool {
-	fact, ok := mounts[path]
-	return ok && fact.Options[option] && (fsType == "" || fact.FSType == fsType)
-}
-
-func effectiveCapabilities(value string) []string {
-	bits, err := strconv.ParseUint(strings.TrimSpace(value), 16, 64)
+	status, err := readProc("/proc/self/status", maxProcessFactBytes)
 	if err != nil {
-		return []string{"UNKNOWN"}
+		return Facts{}, err
 	}
-	names := map[uint]string{10: "NET_BIND_SERVICE", 12: "NET_ADMIN", 13: "NET_RAW"}
-	result := make([]string, 0, 4)
-	for bit := uint(0); bit < 64; bit++ {
-		if bits&(uint64(1)<<bit) == 0 {
-			continue
-		}
-		if name, ok := names[bit]; ok {
-			result = append(result, name)
-		} else {
-			result = append(result, "EXCESS_"+strconv.FormatUint(uint64(bit), 10))
-		}
+	mountInfo, err := readProc("/proc/self/mountinfo", mountevidence.MaxMountInfo)
+	if err != nil {
+		return Facts{}, err
 	}
-	sort.Strings(result)
-	return result
+	uidMap, _ := readProc("/proc/self/uid_map", maxProcessFactBytes)
+	_, tunErr := os.Stat("/dev/net/tun")
+	return Parse(os.Geteuid(), os.Getegid(), status, mountInfo, uidMap, tunErr == nil), nil
+}
+
+func readProc(path string, maxBytes int64) ([]byte, error) {
+	file, err := os.Open(path) // #nosec G304 -- callers supply fixed procfs paths.
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errors.New("procfs container evidence exceeds bounds")
+	}
+	return data, nil
 }
 
 func userNamespaceMode(data []byte) string {
@@ -291,39 +103,4 @@ func userNamespaceMode(data []byte) string {
 		return "initial"
 	}
 	return "remapped"
-}
-
-func localDirectoryRevision(path string) (string, error) {
-	path = filepath.Clean(path)
-	if path == "." || !filepath.IsAbs(path) {
-		return "", errors.New("container data directory is not explicit")
-	}
-	entries, err := os.ReadDir(path)
-	if err != nil || len(entries) > 256 {
-		return "", errors.New("container data directory is unavailable")
-	}
-	type fact struct {
-		Name string
-		Size int64
-		Mode uint32
-	}
-	facts := make([]fact, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil || !info.Mode().IsRegular() {
-			return "", errors.New("container data entry is unsafe")
-		}
-		facts = append(facts, fact{entry.Name(), info.Size(), uint32(info.Mode().Perm())})
-	}
-	return domain.Revision(facts), nil
-}
-
-func maxInt(value, minimum int) int {
-	if value < minimum {
-		return minimum
-	}
-	return value
 }
