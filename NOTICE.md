@@ -43,3 +43,11 @@ and `components/telegram/service/telegram_test.go`. The 15-commit ancestry
 authorship, and relocation `05cd45f7b5424059b91b9a54bd0d708230eb5f7c` keeps
 the two original blobs before adaptation. The Product still admits proxy URLs
 and owns SQLite and Telegram integration fixtures.
+
+Ordinary route-bound TCP/UDP and capless ICMP execution and tests came from
+[the Panel's BlockCheck adapter](https://github.com/AviaryDevs/solovey-ui/tree/8e8fc19079f0ae69774f78489910d6f4d1568ef9/components/blockcheck).
+History `94591ab9a82f994fcb9147b489fc62fc1d95c6a3` preserves the original authors,
+dates and commit links. Relocation `3082c79f5de0649defb983a3b1a070d93e5909e3`
+matches all four source blobs. The namespace broker and target admission
+remain in the consumer. Rule parsing and socket observations come from the
+existing `network/routeevidence` owner.
