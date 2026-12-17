@@ -69,7 +69,11 @@ jobs:
         run: |
           set -euo pipefail
           parent=$(readlink /proc/self/ns/net)
-          go test -c -o "$RUNNER_TEMP/ordinarypath.test" ./network/ordinarypath
+          test_dir=$(mktemp -d /tmp/solovey-ordinarypath.XXXXXXXX)
+          trap 'rm -f -- "$test_dir/ordinarypath.test"; rmdir -- "$test_dir"' EXIT
+          go test -c -o "$test_dir/ordinarypath.test" ./network/ordinarypath
+          chmod 0711 -- "$test_dir"
+          chmod 0755 -- "$test_dir/ordinarypath.test"
           sudo -n unshare --net sh -c '
             set -eu
             ip link set lo up
@@ -80,7 +84,7 @@ jobs:
                 env SOLOVEY_TEST_CAPLESS_ICMP="$mode" SOLOVEY_TEST_PARENT_NETNS="$2" \
                 "$1" -test.run "^TestHostEchoCaplessLoopbackFixture$" -test.timeout=15s -test.v
             done
-          ' sh "$RUNNER_TEMP/ordinarypath.test" "$parent"
+          ' sh "$test_dir/ordinarypath.test" "$parent"
       - name: Verify owned nft transactions in a disposable network namespace
         if: runner.os == 'Linux'
         shell: bash
