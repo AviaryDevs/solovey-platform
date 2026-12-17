@@ -321,15 +321,18 @@ func BindStatfs(fact Fact, resolvedTarget string, kernelReadOnly bool, filesyste
 	return fact, nil
 }
 
-func parseLine(line, target string) (Fact, error) {
+func splitMountFields(line string) ([]string, int) {
 	fields := strings.Fields(line)
-	separator := -1
 	for index, field := range fields {
 		if field == "-" {
-			separator = index
-			break
+			return fields, index
 		}
 	}
+	return fields, -1
+}
+
+func parseLine(line, target string) (Fact, error) {
+	fields, separator := splitMountFields(line)
 	if separator < 6 || separator+3 >= len(fields) {
 		return Fact{}, errors.New("mountinfo record is malformed")
 	}

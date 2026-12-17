@@ -114,13 +114,18 @@ func replace(ops ReplaceOps, target Target, fill func(TemporaryFile) error) (vis
 	return true, ops.SyncDirectory(directory)
 }
 
+// SyncDirectory persists directory metadata after a publication or removal.
 func SyncDirectory(path string) error {
 	directory, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	defer directory.Close()
-	return directory.Sync()
+	syncErr := directory.Sync()
+	closeErr := directory.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 type OpenStageFile func(path string, flags int, mode os.FileMode) (StagedFile, error)

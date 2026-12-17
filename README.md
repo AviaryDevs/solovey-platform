@@ -45,3 +45,10 @@ share the journal lock and never register a broker operation.
 selected local endpoint. Cancellation closes connected I/O. Peer attestation
 and the product's fixed socket and verb policy remain with the caller; an
 unconfirmed outcome never grants permission to retry.
+
+`containerfacts` reads the local process, mount and user namespace facts used
+in container posture. Product profiles decide the expected mounts and
+capabilities; the observation does not attest a container engine or topology.
+
+`durablefs` owns the local write, sync and publication operations used after
+the caller admits the paths and selects the rollback policy.

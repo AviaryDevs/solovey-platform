@@ -51,3 +51,9 @@ dates and commit links. Relocation `3082c79f5de0649defb983a3b1a070d93e5909e3`
 matches all four source blobs. The namespace broker and target admission
 remain in the consumer. Rule parsing and socket observations come from the
 existing `network/routeevidence` owner.
+
+Local container observations and parser tests come from the
+[Panel deployment adapter](https://github.com/AviaryDevs/solovey-ui/tree/694f0c3149fb0169f12f671c8855f28b0cd36e59/service/deployment).
+Scoped ancestry `8d891898e6dfc07c506c2dc358fb5ff08c88f4f0` and byte-identical
+relocation `210f77e9c497d0b981a6f69aa4313377e8768832` precede the split.
+Profile policy, presentation and directory revision identity stay in Panel.
