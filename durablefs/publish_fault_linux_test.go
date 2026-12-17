@@ -1,6 +1,6 @@
 //go:build linux
 
-package deploymentbroker
+package durablefs
 
 import (
 	"errors"
@@ -10,7 +10,6 @@ import (
 )
 
 func TestCheckpointPublicationFaultMatrixReopensOldOrNewGeneration(t *testing.T) {
-	requireRootDeploymentBrokerTest(t)
 	directory := t.TempDir()
 	path := filepath.Join(directory, "checkpoint.json")
 	oldData, newData := []byte(`{"generation":"old"}`), []byte(`{"generation":"new"}`)
@@ -28,11 +27,11 @@ func TestCheckpointPublicationFaultMatrixReopensOldOrNewGeneration(t *testing.T)
 		{name: "child-directory-sync", faultAt: "sync-dir", want: newData},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if err := atomicWrite(path, oldData, 0o600, 0, 0); err != nil {
+			if _, err := Write(LocalReplaceOps(), Target{Path: path, TempPattern: ".publish-", Mode: 0o600, UID: os.Getuid(), GID: os.Getgid()}, oldData); err != nil {
 				t.Fatal(err)
 			}
-			ops := productionDeploymentAtomicOps
-			ops.createTemp = func(directory, pattern string) (deploymentAtomicFile, error) {
+			ops := LocalReplaceOps()
+			ops.CreateTemp = func(directory, pattern string) (TemporaryFile, error) {
 				if test.faultAt == "create" {
 					return nil, fault
 				}
@@ -43,12 +42,13 @@ func TestCheckpointPublicationFaultMatrixReopensOldOrNewGeneration(t *testing.T)
 				return &checkpointFaultAtomicFile{File: file, faultAt: test.faultAt, fault: fault}, nil
 			}
 			if test.faultAt == "rename" {
-				ops.rename = func(string, string) error { return fault }
+				ops.Rename = func(string, string) error { return fault }
 			}
 			if test.faultAt == "sync-dir" {
-				ops.syncDir = func(string) error { return fault }
+				ops.SyncDirectory = func(string) error { return fault }
 			}
-			if err := atomicWriteWithOps(ops, path, newData, 0o600, 0, 0); !errors.Is(err, fault) {
+			visible, err := Write(ops, Target{Path: path, TempPattern: ".publish-", Mode: 0o600, UID: os.Getuid(), GID: os.Getgid()}, newData)
+			if !errors.Is(err, fault) || visible != (test.faultAt == "sync-dir") {
 				t.Fatalf("fault result=%v", err)
 			}
 			reopened, err := os.ReadFile(path)

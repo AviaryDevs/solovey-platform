@@ -43,7 +43,7 @@ func observeWorkspaceHeadroom(read readBounded) (uint64, error) {
 	}
 	after, err := read(membership, 64<<10)
 	if err != nil || string(after) != string(before) {
-		return 0, errors.New("cgroup membership changed during memory observation")
+		return 0, ErrMembershipChanged
 	}
 	remaining := ^uint64(0)
 	for _, limit := range []Headroom{limits.Hard, limits.High} {
