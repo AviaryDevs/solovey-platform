@@ -30,7 +30,7 @@ jobs:
           go-version-file: go.mod
       - run: go mod verify
       - run: go test -race -count=1 -timeout=5m ./...
-      - name: Verify broker ownership and source history
+      - name: Verify source ownership and history
         shell: bash
         run: |
           set -euo pipefail
@@ -40,9 +40,11 @@ jobs:
           git merge-base --is-ancestor 7de30b5ee3be493822432198e1d573221391a2ca HEAD
           git merge-base --is-ancestor a3d2060e6458ec82fca6c6f70853441020735f8d HEAD
           git merge-base --is-ancestor 7740c40136bd1f72bd2a3f878636f65431799d48 HEAD
-          packages=$(go list -deps ./brokerstate ./brokertransport)
+          git merge-base --is-ancestor 84dfaeafef2749f2aad08bf5b353a8142792011b HEAD
+          git merge-base --is-ancestor 89905de2cbe7e190c46b4c5cc55f17cfff0aef9c HEAD
+          packages=$(go list -deps ./brokerstate ./brokertransport ./fileevidence)
           if grep -E '^github\.com/AviaryDevs/(solovey-(ui|runtime|node|backend|frontend)|solovey-component-[^/]+)(/|$)' <<<"$packages"; then
-            echo 'Broker state and transport must not depend on a product, Runtime, or optional component' >&2
+            echo 'Platform primitives must not depend on a product, Runtime, or optional component' >&2
             exit 1
           fi
       - name: Verify route evidence in a disposable network namespace
