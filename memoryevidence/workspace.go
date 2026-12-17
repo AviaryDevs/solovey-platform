@@ -1,53 +1,22 @@
-package resourcepressure
+package memoryevidence
 
 import (
-	"context"
 	"errors"
-	"os"
-	"path"
-	"runtime"
-	"strconv"
 	"strings"
 
 	"github.com/AviaryDevs/solovey-platform/mountevidence"
-	domain "github.com/AviaryDevs/solovey-ui/internal/ops/resourcepressure"
-	"github.com/shirou/gopsutil/v4/mem"
 )
 
-// MemoryWorkspace is an on-demand budget for buffered input, not a promise
-// about application RSS. Keep room for decoding and normalizing the input,
-// concurrent Host services, and other allocations not charged to this limit.
-func (m *Manager) MemoryWorkspace(ctx context.Context, fallback, ceiling int) int {
-	if ctx.Err() != nil || m.Current().State == domain.StateCritical {
-		return 0
-	}
-	available := ^uint64(0)
-	known := false
-	if memory, err := mem.VirtualMemoryWithContext(ctx); err == nil && memory.Total > 0 {
-		available, known = memory.Available, true
-	}
-	if runtime.GOOS == "linux" {
-		remaining, err := cgroupWorkspaceHeadroom(os.ReadFile)
-		if err == nil {
-			available = min(available, remaining)
-		} else {
-			known = false
-		}
-	}
-	return workspaceSize(available, known, fallback, ceiling)
+// ObserveWorkspaceHeadroom reads the tightest finite hard/soft limit in the
+// complete local hierarchy. Unlimited returns MaxUint64. Do not treat an
+// unavailable observation as unlimited; the caller chooses its fallback.
+func ObserveWorkspaceHeadroom() (uint64, error) {
+	return observeWorkspaceHeadroom(openBounded)
 }
 
-func workspaceSize(available uint64, known bool, fallback, ceiling int) int {
-	if !known {
-		ceiling = min(ceiling, fallback)
-	}
-	// ZIP, decoded values, canonical copies, and serialization can coexist.
-	return int(min(available/16, uint64(max(ceiling, 0))))
-}
-
-func cgroupWorkspaceHeadroom(readFile func(string) ([]byte, error)) (uint64, error) {
+func observeWorkspaceHeadroom(read readBounded) (uint64, error) {
 	const membership = "/proc/self/cgroup"
-	before, err := readBoundedCgroupFile(readFile, membership, 64<<10)
+	before, err := read(membership, 64<<10)
 	if err != nil {
 		return 0, err
 	}
@@ -55,7 +24,7 @@ func cgroupWorkspaceHeadroom(readFile func(string) ([]byte, error)) (uint64, err
 	if err != nil {
 		return 0, err
 	}
-	info, err := readBoundedCgroupFile(readFile, "/proc/self/mountinfo", mountevidence.MaxMountInfo)
+	info, err := read("/proc/self/mountinfo", mountevidence.MaxMountInfo)
 	if err != nil {
 		return 0, err
 	}
@@ -68,36 +37,43 @@ func cgroupWorkspaceHeadroom(readFile func(string) ([]byte, error)) (uint64, err
 	if err != nil || mount.Root != "/" || mount.MountPoint != root || mount.Filesystem != "cgroup2" {
 		return 0, mountevidence.ErrUnavailable
 	}
-	remaining := ^uint64(0)
-	for dir := path.Join(root, strings.TrimPrefix(leaf, "/")); ; dir = path.Dir(dir) {
-		limit := ^uint64(0)
-		for _, name := range []string{"memory.max", "memory.high"} {
-			raw, readErr := readBoundedCgroupFile(readFile, path.Join(dir, name), 128)
-			value := strings.TrimSpace(string(raw))
-			if errors.Is(readErr, os.ErrNotExist) || readErr == nil && value == "max" {
-				continue
-			}
-			bytes, parseErr := strconv.ParseUint(value, 10, 64)
-			if readErr != nil || parseErr != nil {
-				return 0, errors.New("cgroup memory limit is unreadable")
-			}
-			limit = min(bytes, limit)
-		}
-		if limit != ^uint64(0) {
-			raw, readErr := readBoundedCgroupFile(readFile, path.Join(dir, "memory.current"), 128)
-			current, parseErr := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
-			if readErr != nil || parseErr != nil {
-				return 0, errors.New("cgroup memory charge is unreadable")
-			}
-			remaining = min(remaining, max(limit, current)-current)
-		}
-		if dir == root {
-			break
-		}
+	limits, err := readCgroupHeadroom(root, leaf, true, counterReader(read, 128))
+	if err != nil {
+		return 0, err
 	}
-	after, err := readBoundedCgroupFile(readFile, membership, 64<<10)
+	after, err := read(membership, 64<<10)
 	if err != nil || string(after) != string(before) {
 		return 0, errors.New("cgroup membership changed during memory observation")
 	}
+	remaining := ^uint64(0)
+	for _, limit := range []Headroom{limits.Hard, limits.High} {
+		if limit.Finite {
+			remaining = min(remaining, limit.Bytes)
+		}
+	}
 	return remaining, nil
+}
+
+func parseUnifiedCgroupLeaf(data []byte) (string, error) {
+	if len(data) == 0 || len(data) > 64<<10 {
+		return "", errors.New("cgroup membership is unavailable")
+	}
+	leaf := ""
+	for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+		parts := strings.Split(line, ":")
+		if len(parts) != 3 || strings.ContainsAny(line, "\x00\r\t") {
+			return "", errors.New("cgroup membership is malformed")
+		}
+		if parts[0] != "0" || parts[1] != "" {
+			continue
+		}
+		if leaf != "" || !canonicalAbsolute(parts[2]) {
+			return "", errors.New("unified cgroup leaf is malformed")
+		}
+		leaf = parts[2]
+	}
+	if leaf == "" {
+		return "", errors.New("unified cgroup leaf is absent")
+	}
+	return leaf, nil
 }
