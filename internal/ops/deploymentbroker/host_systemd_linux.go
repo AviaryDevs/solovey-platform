@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/AviaryDevs/solovey-platform/durablefs"
 	"io"
 	"os"
 	"os/exec"
@@ -1414,74 +1415,28 @@ func copyRegular(source, target string, mode os.FileMode, uid, gid int) error {
 }
 
 type deploymentCopyOps struct {
-	createTemp func(string, string) (deploymentAtomicFile, error)
-	copy       func(io.Writer, io.Reader) (int64, error)
-	remove     func(string) error
-	rename     func(string, string) error
-	syncDir    func(string) error
+	durablefs.ReplaceOps
+	copy func(io.Writer, io.Reader) (int64, error)
 }
 
-var productionDeploymentCopyOps = deploymentCopyOps{
-	createTemp: func(directory, pattern string) (deploymentAtomicFile, error) {
-		return os.CreateTemp(directory, pattern)
-	},
-	copy: io.Copy, remove: os.Remove, rename: os.Rename, syncDir: syncDir,
-}
+var productionDeploymentCopyOps = deploymentCopyOps{ReplaceOps: durablefs.LocalReplaceOps(), copy: io.Copy}
 
 func copyRegularWithOps(ops deploymentCopyOps, source, target string, mode os.FileMode, uid, gid int) error {
-	if ops.createTemp == nil || ops.copy == nil || ops.remove == nil || ops.rename == nil || ops.syncDir == nil {
+	_, err := durablefs.CopyStableRegular(ops.ReplaceOps, ops.copy, source, 0, 4<<30, durablefs.Target{
+		Path: target, TempPattern: ".solovey-db-migration-", Mode: mode, UID: uid, GID: gid,
+	})
+	switch err {
+	case durablefs.ErrOperations:
 		return errors.New("legacy SQLite copy contract is unavailable")
-	}
-	fd, err := unix.Open(source, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return err
-	}
-	input := os.NewFile(uintptr(fd), source)
-	if input == nil {
-		_ = unix.Close(fd)
+	case durablefs.ErrDescriptor:
 		return errors.New("legacy database descriptor is unavailable")
-	}
-	defer input.Close()
-	var before unix.Stat_t
-	if err := unix.Fstat(fd, &before); err != nil || before.Mode&unix.S_IFMT != unix.S_IFREG || before.Uid != 0 || before.Size < 0 || before.Size > 4<<30 {
+	case durablefs.ErrUnsafeSource:
 		return errors.New("legacy database file is unsafe")
-	}
-	directory := filepath.Dir(target)
-	temporary, err := ops.createTemp(directory, ".solovey-db-migration-")
-	if err != nil {
-		return err
-	}
-	name := temporary.Name()
-	cleanupOK := false
-	defer func() {
-		_ = temporary.Close()
-		if !cleanupOK {
-			_ = ops.remove(name)
-		}
-	}()
-	if err := temporary.Chmod(mode); err != nil {
-		return err
-	}
-	if err := temporary.Chown(uid, gid); err != nil {
-		return err
-	}
-	written, err := ops.copy(temporary, io.LimitReader(input, before.Size+1))
-	var after unix.Stat_t
-	statErr := unix.Fstat(fd, &after)
-	if err != nil || written != before.Size || statErr != nil || before.Dev != after.Dev || before.Ino != after.Ino || before.Size != after.Size || before.Mtim != after.Mtim || before.Ctim != after.Ctim {
+	case durablefs.ErrSourceChange:
 		return errors.New("legacy database changed while copying")
-	}
-	if err := temporary.Sync(); err != nil {
+	default:
 		return err
 	}
-	if err := temporary.Close(); err != nil {
-		return err
-	}
-	if err := ops.rename(name, target); err != nil {
-		return err
-	}
-	cleanupOK = true
-	return ops.syncDir(directory)
 }
 
 func secureRootFile(path string, limit int64) ([]byte, os.FileInfo, error) {
@@ -1515,76 +1470,22 @@ func secureRootFile(path string, limit int64) ([]byte, os.FileInfo, error) {
 	return data, info, nil
 }
 
-type deploymentAtomicFile interface {
-	Name() string
-	Chmod(os.FileMode) error
-	Chown(int, int) error
-	Write([]byte) (int, error)
-	Sync() error
-	Close() error
-}
-
-type deploymentAtomicOps struct {
-	createTemp func(string, string) (deploymentAtomicFile, error)
-	remove     func(string) error
-	rename     func(string, string) error
-	syncDir    func(string) error
-}
-
-var productionDeploymentAtomicOps = deploymentAtomicOps{
-	createTemp: func(directory, pattern string) (deploymentAtomicFile, error) {
-		return os.CreateTemp(directory, pattern)
-	},
-	remove:  os.Remove,
-	rename:  os.Rename,
-	syncDir: syncDir,
-}
+var productionDeploymentAtomicOps = durablefs.LocalReplaceOps()
 
 func atomicWrite(path string, data []byte, mode os.FileMode, uid, gid int) error {
 	return atomicWriteWithOps(productionDeploymentAtomicOps, path, data, mode, uid, gid)
 }
 
-func atomicWriteWithOps(ops deploymentAtomicOps, path string, data []byte, mode os.FileMode, uid, gid int) error {
-	if ops.createTemp == nil || ops.remove == nil || ops.rename == nil || ops.syncDir == nil {
+func atomicWriteWithOps(ops durablefs.ReplaceOps, path string, data []byte, mode os.FileMode, uid, gid int) error {
+	_, err := durablefs.Write(ops, durablefs.Target{Path: path, TempPattern: ".solovey-deployment-", Mode: mode, UID: uid, GID: gid}, data)
+	switch err {
+	case durablefs.ErrOperations:
 		return errors.New("deployment atomic filesystem contract is unavailable")
-	}
-	directory := filepath.Dir(path)
-	info, err := os.Lstat(directory)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+	case durablefs.ErrDirectory:
 		return errors.New("deployment write directory is unsafe")
-	}
-	temporary, err := ops.createTemp(directory, ".solovey-deployment-")
-	if err != nil {
+	default:
 		return err
 	}
-	name := temporary.Name()
-	ok := false
-	defer func() {
-		_ = temporary.Close()
-		if !ok {
-			_ = ops.remove(name)
-		}
-	}()
-	if err := temporary.Chmod(mode); err != nil {
-		return err
-	}
-	if err := temporary.Chown(uid, gid); err != nil {
-		return err
-	}
-	if _, err := temporary.Write(data); err != nil {
-		return err
-	}
-	if err := temporary.Sync(); err != nil {
-		return err
-	}
-	if err := temporary.Close(); err != nil {
-		return err
-	}
-	if err := ops.rename(name, path); err != nil {
-		return err
-	}
-	ok = true
-	return ops.syncDir(directory)
 }
 
 func ensureRootDirectory(path string, mode os.FileMode) error {
@@ -1612,14 +1513,7 @@ func ensureRootDirectoryWithSync(path string, mode os.FileMode, synchronize func
 	return synchronize(filepath.Dir(path))
 }
 
-func syncDir(path string) error {
-	directory, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer directory.Close()
-	return directory.Sync()
-}
+func syncDir(path string) error { return durablefs.SyncDirectory(path) }
 
 func fixedBinary(paths ...string) (*executableobject.Object, error) {
 	for _, path := range paths {
