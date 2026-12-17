@@ -15,7 +15,7 @@ Solovey Host.
 `brokertransport` and its Linux socket tests originated in Solovey UI's
 `internal/ops/privilegedbroker` at the same baseline. Its reader observes
 credentials and frames; the consumer still provides the wire decoder and
-retains operation policy, attestation, dispatch, and diagnostic retention.
+retains operation policy, attestation, and diagnostic retention.
 
 The import merge includes the scoped source history as an ancestor, without
 rewriting any published Platform commit or tag. Use `git log --full-history
@@ -57,3 +57,10 @@ Local container observations and parser tests come from the
 Scoped ancestry `8d891898e6dfc07c506c2dc358fb5ff08c88f4f0` and byte-identical
 relocation `210f77e9c497d0b981a6f69aa4313377e8768832` precede the split.
 Profile policy, presentation and directory revision identity stay in Panel.
+
+The dispatch sequence in `brokerstate/dispatch.go` comes from
+[the Panel broker](https://github.com/AviaryDevs/solovey-ui/blob/694f0c3149fb0169f12f671c8855f28b0cd36e59/internal/ops/privilegedbroker/server.go).
+Scoped history `04c98fdc03da8d546f1962b49d0b1084d842fa0a` and byte-identical
+relocation `a98bdefaf4c555ab3365921992a4be5c60ac26f2` precede adaptation.
+Peer and writer attestation, the verb registry, audit, and installed policy
+remain with the composing broker.
