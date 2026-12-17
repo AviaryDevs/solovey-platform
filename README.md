@@ -36,3 +36,8 @@ format: replay, fences, completed authority, bounded compaction and interrupted
 write recovery. The product supplies the admitted root and ownership check,
 registered operations, peer proof and legacy retention policy. Local records
 share the journal lock and never register a broker operation.
+
+`brokertransport` owns the bounded request/reply exchange on an already
+selected local endpoint. Cancellation closes connected I/O. Peer attestation
+and the product's fixed socket and verb policy remain with the caller; an
+unconfirmed outcome never grants permission to retry.

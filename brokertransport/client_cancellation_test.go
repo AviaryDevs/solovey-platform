@@ -1,11 +1,14 @@
-package privilegedbroker
+package brokertransport
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"testing"
 	"time"
+
+	"github.com/AviaryDevs/solovey-platform/brokerstate"
 )
 
 func TestClientCancellationClosesConnectedResponseWait(t *testing.T) {
@@ -14,18 +17,25 @@ func TestClientCancellationClosesConnectedResponseWait(t *testing.T) {
 	requestRead, serverDone := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(serverDone)
-		var request Request
-		if ReadFrame(serverSide, &request, MaxRequestBytes) == nil {
+		var request brokerstate.Request
+		if brokerstate.ReadFrame(serverSide, &request, brokerstate.MaxRequestBytes) == nil {
 			close(requestRead)
 		}
 		_, _ = io.Copy(io.Discard, serverSide)
 	}()
-	client := &Client{Role: RolePanel, BootID: "fixture-boot", Dial: func(context.Context, string) (net.Conn, error) { return clientSide, nil }}
+	request := brokerstate.Request{ProtocolVersion: brokerstate.ProtocolVersion, CapabilityRevision: "test-1",
+		RequestID: "request-1", OperationID: "cancellation-fixture", Role: "fixture", Verb: "fixture.observe",
+		BootID: "fixture-boot", DeadlineAt: time.Now().Add(2 * time.Minute).UnixMilli(), Payload: []byte("{}")}
+	request.PayloadDigest = brokerstate.Digest(request.Payload)
+	exchange, err := PrepareClientExchange(request, true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := client.Invoke(ctx, Call{Verb: VerbCapabilities, OperationID: "cancellation-fixture", Timeout: 2 * time.Minute, Payload: struct{}{}}, nil)
+		_, err := exchange.Invoke(ctx, time.UnixMilli(request.DeadlineAt), func(context.Context) (net.Conn, error) { return clientSide, nil }, nil, nil)
 		done <- err
 	}()
 	select {
@@ -36,8 +46,8 @@ func TestClientCancellationClosesConnectedResponseWait(t *testing.T) {
 	cancel()
 	select {
 	case err := <-done:
-		if err == nil {
-			t.Fatal("cancelled request acquired a receipt")
+		if !errors.Is(err, ErrOutcomeUnconfirmed) {
+			t.Fatalf("cancelled exchange returned %v", err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("connected broker ignored caller cancellation")
