@@ -42,7 +42,9 @@ jobs:
           git merge-base --is-ancestor 7740c40136bd1f72bd2a3f878636f65431799d48 HEAD
           git merge-base --is-ancestor 84dfaeafef2749f2aad08bf5b353a8142792011b HEAD
           git merge-base --is-ancestor 89905de2cbe7e190c46b4c5cc55f17cfff0aef9c HEAD
-          packages=$(go list -deps ./brokerstate ./brokertransport ./fileevidence)
+          git merge-base --is-ancestor 99adcb3c9c6d060ff144e91ad756e4cf8bf16867 HEAD
+          git merge-base --is-ancestor 3f60e8f99ada415fa81fb3576786b904335bdf2d HEAD
+          packages=$(go list -deps ./brokerstate ./brokertransport ./fileevidence ./network/routeevidence)
           if grep -E '^github\.com/AviaryDevs/(solovey-(ui|runtime|node|backend|frontend)|solovey-component-[^/]+)(/|$)' <<<"$packages"; then
             echo 'Platform primitives must not depend on a product, Runtime, or optional component' >&2
             exit 1
@@ -56,6 +58,8 @@ jobs:
           go test -tags zapretproof -c -o "$RUNNER_TEMP/routeevidence.test" ./network/routeevidence
           sudo -n unshare --net -- env SOLOVEY_TEST_PARENT_NETNS="$parent" \
             "$RUNNER_TEMP/routeevidence.test" -test.run '^TestZapretLinuxGatewaySnapshot$' -test.timeout=45s -test.v
+          sudo -n unshare --net -- env SOLOVEY_TEST_PARENT_NETNS="$parent" SOLOVEY_TEST_BASELINE_ISOLATED=1 \
+            "$RUNNER_TEMP/routeevidence.test" -test.run '^TestBaselineReadsKernelRules$' -test.timeout=30s -test.v
       - name: Verify owned nft transactions in a disposable network namespace
         if: runner.os == 'Linux'
         shell: bash
