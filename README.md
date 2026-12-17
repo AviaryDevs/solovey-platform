@@ -39,7 +39,10 @@ still attests the expected namespace and decides which destinations to allow.
 format: replay, fences, completed authority, bounded compaction and interrupted
 write recovery. The product supplies the admitted root and ownership check,
 registered operations, peer proof and legacy retention policy. Local records
-share the journal lock and never register a broker operation.
+share the journal lock and never register a broker operation. Its dispatcher
+serializes admitted mutations with local authority cleanup, rechecks authority
+before replay and effects, and returns only a bounded reply. The caller binds
+the closed operation registry and supplies its authentication checks.
 
 `brokertransport` owns the bounded request/reply exchange on an already
 selected local endpoint. Cancellation closes connected I/O. Peer attestation
