@@ -59,7 +59,7 @@ jobs:
           git merge-base --is-ancestor a98bdefaf4c555ab3365921992a4be5c60ac26f2 HEAD
           test "$(git rev-parse 04c98fdc03da8d546f1962b49d0b1084d842fa0a:internal/ops/privilegedbroker/server.go)" = \
             "$(git rev-parse a98bdefaf4c555ab3365921992a4be5c60ac26f2:brokerstate/dispatch.go)"
-          packages=$(go list -deps -test ./containerfacts ./durablefs ./memoryevidence ./mountevidence ./processevidence ./brokerstate ./brokertransport ./fileevidence ./network/localevidence ./network/routeevidence ./network/ordinarypath)
+          packages=$(go list -deps -test ./containerfacts ./durablefs ./memoryevidence ./pressureevidence ./mountevidence ./processevidence ./brokerstate ./brokertransport ./fileevidence ./network/localevidence ./network/routeevidence ./network/ordinarypath)
           if grep -E '^github\.com/AviaryDevs/(solovey-(ui|runtime|node|backend|frontend)|solovey-component-[^/]+)(/|$)' <<<"$packages"; then
             echo 'Platform primitives must not depend on a product, Runtime, or optional component' >&2
             exit 1
