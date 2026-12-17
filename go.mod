@@ -3,7 +3,7 @@ module github.com/AviaryDevs/solovey-platform
 go 1.26.11
 
 require (
-	github.com/AviaryDevs/solovey-host v0.12.11
+	github.com/AviaryDevs/solovey-host v0.12.17
 	github.com/mdlayher/netlink v1.11.2
 	github.com/mdlayher/socket v0.6.0
 	golang.org/x/sys v0.49.0
