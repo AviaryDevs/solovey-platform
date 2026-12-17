@@ -1,17 +1,17 @@
-//go:build linux && !minimal
+//go:build linux
 
-package blockcheck
+package ordinarypath
 
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
-	feature "github.com/AviaryDevs/solovey-component-blockcheck"
 	"golang.org/x/net/icmp"
 )
 
@@ -44,6 +44,12 @@ func TestHostEchoCaplessLoopbackFixture(t *testing.T) {
 	if mode != "allow" && mode != "deny" {
 		t.Skip("requires an isolated Linux namespace with only loopback")
 	}
+	parent := os.Getenv("SOLOVEY_TEST_PARENT_NETNS")
+	self, err := os.Readlink("/proc/self/ns/net")
+	interfaces, ifaceErr := net.Interfaces()
+	if parent == "" || err != nil || self == parent || ifaceErr != nil || len(interfaces) != 1 || interfaces[0].Flags&net.FlagLoopback == 0 {
+		t.Fatal("fixture must be in a separate loopback-only network namespace")
+	}
 	data, err := os.ReadFile("/proc/self/status")
 	if err != nil || os.Geteuid() == 0 || !strings.Contains(string(data), "CapBnd:\t0000000000000000\n") ||
 		!strings.Contains(string(data), "CapEff:\t0000000000000000\n") {
@@ -59,7 +65,7 @@ func TestHostEchoCaplessLoopbackFixture(t *testing.T) {
 				defer conn.Close()
 			}
 			if mode == "deny" {
-				if !errors.Is(err, feature.ErrICMPEchoUnavailable) || conn != nil {
+				if !errors.Is(err, ErrEchoUnavailable) || conn != nil {
 					t.Fatalf("denied Echo socket = %v, %v", conn, err)
 				}
 				return

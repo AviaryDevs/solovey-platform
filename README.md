@@ -31,6 +31,10 @@ process-specific ownership proof and cannot grant operation authority.
 clients. An explicit proxy always requires the caller's URL admission policy.
 Construction does not dial or read feature settings.
 
+`network/ordinarypath` verifies the namespace, socket and egress route for
+already admitted connections and unprivileged ICMP echo. Product policy
+still attests the expected namespace and decides which destinations to allow.
+
 `brokerstate` owns the typed local envelope and the existing durable receipt
 format: replay, fences, completed authority, bounded compaction and interrupted
 write recovery. The product supplies the admitted root and ownership check,

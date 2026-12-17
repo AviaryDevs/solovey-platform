@@ -1,6 +1,6 @@
-//go:build linux && !minimal
+//go:build linux
 
-package blockcheck
+package ordinarypath
 
 import (
 	"bytes"
@@ -9,7 +9,6 @@ import (
 	"errors"
 	"net/netip"
 
-	feature "github.com/AviaryDevs/solovey-component-blockcheck"
 	"github.com/mdlayher/socket"
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
@@ -17,38 +16,39 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func (b hostBaseline) echoICMP(ctx context.Context, addr netip.Addr) (feature.SocketEvidence, error) {
-	if !permitTarget(addr) || !addr.IsGlobalUnicast() || addr.Zone() != "" || addr.Is4In6() {
-		return feature.SocketEvidence{}, feature.ErrTargetRejected
+// EchoICMP verifies an ordinary datagram socket before exchanging a single Echo challenge.
+func (b Path) EchoICMP(ctx context.Context, addr netip.Addr) (SocketEvidence, error) {
+	if !addr.IsGlobalUnicast() || addr.Zone() != "" || addr.Is4In6() {
+		return SocketEvidence{}, ErrTargetRejected
 	}
 	handle, before, err := beginBaselineRoute(ctx, addr)
 	if err != nil {
-		return feature.SocketEvidence{}, err
+		return SocketEvidence{}, err
 	}
 	defer handle.Close()
 	probe := echoEndpoint(addr)
 	conn, err := probe.open(ctx)
 	if err != nil {
-		return feature.SocketEvidence{}, err
+		return SocketEvidence{}, err
 	}
 	defer conn.Close()
 	raw, err := conn.SyscallConn()
 	if err != nil || b.inspectSocket(ctx, "", "", raw) != nil {
-		return feature.SocketEvidence{}, feature.ErrBaselineUnobservable
+		return SocketEvidence{}, ErrUnobservable
 	}
 	sockaddr, err := conn.Getsockname()
 	local, id := echoAddress(sockaddr)
 	if err != nil || id == 0 || local != before.source {
-		return feature.SocketEvidence{}, feature.ErrBaselineUnobservable
+		return SocketEvidence{}, ErrUnobservable
 	}
 	after, err := baselineLookup(ctx, handle, addr, local)
 	if err != nil || after != before || ctx.Err() != nil {
-		return feature.SocketEvidence{}, feature.ErrBaselineUnobservable
+		return SocketEvidence{}, ErrUnobservable
 	}
-	if err := probe.exchange(ctx, conn, addr, id); errors.Is(err, feature.ErrICMPEchoNotSent) {
-		return feature.SocketEvidence{}, err
+	if err := probe.exchange(ctx, conn, addr, id); errors.Is(err, ErrEchoNotSent) {
+		return SocketEvidence{}, err
 	} else {
-		return feature.SocketEvidence{Interface: after.name, OutsidePanel: true}, err
+		return SocketEvidence{Interface: after.name, Observed: true}, err
 	}
 }
 
@@ -82,14 +82,14 @@ func (p hostEcho) open(ctx context.Context) (*socket.Conn, error) {
 	// back to raw sockets or modify the Host's permission settings.
 	conn, err := socket.Socket(p.domain, unix.SOCK_DGRAM, p.protocol, "blockcheck-icmp", nil)
 	if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EPROTONOSUPPORT) {
-		return nil, feature.ErrICMPEchoUnavailable
+		return nil, ErrEchoUnavailable
 	}
 	if err != nil {
-		return nil, feature.ErrICMPEchoNotSent
+		return nil, ErrEchoNotSent
 	}
 	if _, err := conn.Connect(ctx, p.peer); err != nil {
 		_ = conn.Close()
-		return nil, feature.ErrICMPEchoNotSent
+		return nil, ErrEchoNotSent
 	}
 	return conn, nil
 }
@@ -99,18 +99,18 @@ const echoSeq = 1
 func (p hostEcho) exchange(ctx context.Context, conn *socket.Conn, dst netip.Addr, id int) error {
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
-		return feature.ErrICMPEchoNotSent
+		return ErrEchoNotSent
 	}
 	message := icmp.Message{Type: p.request, Body: &icmp.Echo{ID: id, Seq: echoSeq, Data: nonce[:]}}
 	data, err := message.Marshal(nil)
 	if err != nil {
-		return feature.ErrICMPEchoNotSent
+		return ErrEchoNotSent
 	}
 	// Echo has no destination port, so Linux getpeername reports ENOTCONN
 	// even after a successful connect. Send without a per-message address to
 	// the connected peer and verify the source on receipt.
 	if n, err := conn.Sendmsg(ctx, data, nil, nil, 0); err != nil || n != len(data) {
-		return feature.ErrICMPEchoNotSent
+		return ErrEchoNotSent
 	}
 	n, _, flags, sa, err := conn.Recvmsg(ctx, data, nil, 0)
 	if err != nil {

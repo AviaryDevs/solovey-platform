@@ -3,6 +3,7 @@ name: Platform source
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -44,7 +45,9 @@ jobs:
           git merge-base --is-ancestor 89905de2cbe7e190c46b4c5cc55f17cfff0aef9c HEAD
           git merge-base --is-ancestor 99adcb3c9c6d060ff144e91ad756e4cf8bf16867 HEAD
           git merge-base --is-ancestor 3f60e8f99ada415fa81fb3576786b904335bdf2d HEAD
-          packages=$(go list -deps ./brokerstate ./brokertransport ./fileevidence ./network/routeevidence)
+          git merge-base --is-ancestor 94591ab9a82f994fcb9147b489fc62fc1d95c6a3 HEAD
+          git merge-base --is-ancestor 3082c79f5de0649defb983a3b1a070d93e5909e3 HEAD
+          packages=$(go list -deps ./brokerstate ./brokertransport ./fileevidence ./network/routeevidence ./network/ordinarypath)
           if grep -E '^github\.com/AviaryDevs/(solovey-(ui|runtime|node|backend|frontend)|solovey-component-[^/]+)(/|$)' <<<"$packages"; then
             echo 'Platform primitives must not depend on a product, Runtime, or optional component' >&2
             exit 1
@@ -60,6 +63,24 @@ jobs:
             "$RUNNER_TEMP/routeevidence.test" -test.run '^TestZapretLinuxGatewaySnapshot$' -test.timeout=45s -test.v
           sudo -n unshare --net -- env SOLOVEY_TEST_PARENT_NETNS="$parent" SOLOVEY_TEST_BASELINE_ISOLATED=1 \
             "$RUNNER_TEMP/routeevidence.test" -test.run '^TestBaselineReadsKernelRules$' -test.timeout=30s -test.v
+      - name: Verify capless ICMP in a loopback-only network namespace
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          parent=$(readlink /proc/self/ns/net)
+          go test -c -o "$RUNNER_TEMP/ordinarypath.test" ./network/ordinarypath
+          sudo -n unshare --net sh -c '
+            set -eu
+            ip link set lo up
+            for mode in allow deny; do
+              if [ "$mode" = allow ]; then range="65534 65534"; else range="1 0"; fi
+              printf "%s\n" "$range" > /proc/sys/net/ipv4/ping_group_range
+              setpriv --reuid=65534 --regid=65534 --clear-groups --bounding-set=-all --no-new-privs \
+                env SOLOVEY_TEST_CAPLESS_ICMP="$mode" SOLOVEY_TEST_PARENT_NETNS="$2" \
+                "$1" -test.run "^TestHostEchoCaplessLoopbackFixture$" -test.timeout=15s -test.v
+            done
+          ' sh "$RUNNER_TEMP/ordinarypath.test" "$parent"
       - name: Verify owned nft transactions in a disposable network namespace
         if: runner.os == 'Linux'
         shell: bash
