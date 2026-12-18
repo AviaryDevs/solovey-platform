@@ -1,6 +1,6 @@
-// Package routeevidence owns bounded observations of a host's admitted route
-// and hook configuration. It does not allocate or modify network resources.
-package routeevidence
+// Package facts contains route observations shared by Platform and the
+// planner, without importing OS execution.
+package facts
 
 import (
 	"net/netip"
@@ -27,10 +27,11 @@ func (e ZapretEgress) Valid() bool {
 	return e.NamespaceCookie != 0 && e.IfIndex > 0 &&
 		len(e.RouteRevision) == 64 && strings.Trim(e.RouteRevision, "0123456789abcdef") == "" &&
 		(e.IPv4Gateway.IsValid() || e.IPv6Gateway.IsValid()) &&
-		(!e.IPv4Gateway.IsValid() || e.IPv4Gateway.Is4() && zapretGateway(e.IPv4Gateway)) &&
-		(!e.IPv6Gateway.IsValid() || e.IPv6Gateway.Is6() && !e.IPv6Gateway.Is4In6() && zapretGateway(e.IPv6Gateway))
+		(!e.IPv4Gateway.IsValid() || e.IPv4Gateway.Is4() && ValidZapretGateway(e.IPv4Gateway)) &&
+		(!e.IPv6Gateway.IsValid() || e.IPv6Gateway.Is6() && !e.IPv6Gateway.Is4In6() && ValidZapretGateway(e.IPv6Gateway))
 }
 
-func zapretGateway(addr netip.Addr) bool {
+// ValidZapretGateway checks the address form used in installed route evidence.
+func ValidZapretGateway(addr netip.Addr) bool {
 	return addr.Zone() == "" && (addr.IsGlobalUnicast() || addr.IsLinkLocalUnicast())
 }

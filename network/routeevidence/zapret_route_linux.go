@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/AviaryDevs/solovey-host/networkidentity"
+	"github.com/AviaryDevs/solovey-platform/network/routeevidence/facts"
+
 	"github.com/mdlayher/netlink"
 	"github.com/mdlayher/socket"
 	"golang.org/x/sys/unix"
@@ -243,7 +245,7 @@ func parseZapretDefaultRoute(data []byte, ifindex int32, family byte) (netip.Add
 		}
 		stable = append(stable, netlink.Attribute{Type: typ, Data: attrs.Bytes()})
 	}
-	if attrs.Err() != nil || table != unix.RT_TABLE_MAIN || oif != uint32(ifindex) || !zapretGateway(gateway) ||
+	if attrs.Err() != nil || table != unix.RT_TABLE_MAIN || oif != uint32(ifindex) || !facts.ValidZapretGateway(gateway) ||
 		family == unix.AF_INET && !gateway.Is4() || family == unix.AF_INET6 && (!gateway.Is6() || gateway.Is4In6()) {
 		return netip.Addr{}, "", errors.New("default gateway does not use the selected link and family in table main")
 	}
