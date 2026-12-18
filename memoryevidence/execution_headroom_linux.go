@@ -1,78 +1,68 @@
-//go:build linux && !minimal && !without_zapret
+//go:build linux
 
-package privilegedbroker
+package memoryevidence
 
 import (
 	"context"
 	"errors"
-	"fmt"
-	"os"
 
-	"github.com/AviaryDevs/solovey-component-zapret/binding/engineinput"
-	"github.com/AviaryDevs/solovey-platform/memoryevidence"
 	"github.com/AviaryDevs/solovey-platform/mountevidence"
 	"github.com/AviaryDevs/solovey-platform/processevidence"
 	"github.com/shirou/gopsutil/v4/mem"
+	"golang.org/x/sys/unix"
 )
 
-var errZapretMemoryEvidence = errors.New("installed Zapret memory headroom could not be verified")
-
-const zapretCgroupRoot = "/sys/fs/cgroup"
-
-func checkZapretMemoryBudget(ctx context.Context, layout installedZapretLayout, command ZapretEngineCommand, activePID int) error {
-	limits, err := observeZapretMemoryLimits(ctx)
-	if err != nil {
-		return err
-	}
-	// The active engine is still charged during preflight. Reserve an
-	// additional working set before risking a restart; for a cold start the
-	// pinned executable size is only a lower-bound proxy.
-	image, err := os.Stat(layout.enginePath())
-	if err != nil || image.Size() <= 0 {
-		return fmt.Errorf("%w: pinned engine image size is unavailable", errZapretMemoryEvidence)
-	}
-	workingSet := uint64(image.Size())
-	if activePID > 0 {
-		peak, peakErr := processevidence.ResidentHighWater(activePID)
-		if peakErr != nil {
-			return fmt.Errorf("%w: active engine memory high-water mark is unavailable", errZapretMemoryEvidence)
-		}
-		workingSet = max(workingSet, peak)
-	}
-	return engineinput.AdmitReplacement(limits, workingSet, command.Args, command.Lua, command.ListFiles)
+// ExecutionHeadroom separates host availability from the limits of the
+// calling process's cgroup. A non-finite limit does not constrain execution.
+type ExecutionHeadroom struct {
+	HostAvailable uint64
+	Cgroup        CgroupHeadroom
 }
 
-func observeZapretMemoryLimits(ctx context.Context) (engineinput.MemoryLimits, error) {
+// ObserveExecutionHeadroom reads host memory and, on the unified mount,
+// verifies that the descendant limits belong to the same current membership.
+// The caller still decides how much memory an operation needs.
+func ObserveExecutionHeadroom(ctx context.Context) (ExecutionHeadroom, error) {
 	host, err := mem.VirtualMemoryWithContext(ctx)
 	if err != nil {
-		return engineinput.MemoryLimits{}, fmt.Errorf("%w: Host MemAvailable is unavailable", errZapretMemoryEvidence)
+		return ExecutionHeadroom{}, errors.New("Host MemAvailable is unavailable")
 	}
-	limits := engineinput.MemoryLimits{Hard: engineinput.Headroom{Source: "Host MemAvailable", Bytes: host.Available}}
-	if cgroup2Filesystem(zapretCgroupRoot) {
-		mount, mountErr := mountevidence.ObserveUniqueMount(zapretCgroupRoot)
-		before := processevidence.SelfCgroup()
-		leaf, ok := processevidence.UnifiedCgroup(before)
-		if mountErr != nil || mount.MountPoint != zapretCgroupRoot || mount.Root != "/" || !ok {
-			return engineinput.MemoryLimits{}, fmt.Errorf("%w: broker cgroup v2 membership or mount is unavailable", errZapretMemoryEvidence)
-		}
-		observed, err := memoryevidence.ReadDescendantHeadroom(zapretCgroupRoot, leaf)
-		after := processevidence.SelfCgroup()
-		if err != nil {
-			return engineinput.MemoryLimits{}, fmt.Errorf("%w: %s", errZapretMemoryEvidence, err)
-		}
-		if before.CgroupRevision != after.CgroupRevision {
-			return engineinput.MemoryLimits{}, fmt.Errorf("%w: broker cgroup v2 membership changed", errZapretMemoryEvidence)
-		}
-		if observed.Hard.Finite && observed.Hard.Bytes < limits.Hard.Bytes {
-			limits.Hard = engineinput.Headroom{Source: "broker cgroup v2 memory.max", Bytes: observed.Hard.Bytes}
-		}
-		if observed.High.Finite {
-			limits.Throttle = engineinput.Headroom{Source: "broker cgroup v2 memory.high", Bytes: observed.High.Bytes}
-		}
+	result := ExecutionHeadroom{HostAvailable: host.Available}
+	const root = "/sys/fs/cgroup"
+	if !IsCgroup2Filesystem(root) {
+		return result, nil
 	}
-	return limits, nil
+	result.Cgroup, err = observeMountedHeadroom(root, mountevidence.ObserveUniqueMount, processevidence.SelfCgroup, ReadDescendantHeadroom)
+	if err != nil {
+		return ExecutionHeadroom{}, err
+	}
+	return result, nil
 }
 
-func reserveZapretListWorkspace(ctx context.Context) func(bytes, lines int) error {
-	return engineinput.ReserveListWorkspace(ctx, observeZapretMemoryLimits)
+func IsCgroup2Filesystem(path string) bool {
+	var stat unix.Statfs_t
+	return unix.Statfs(path, &stat) == nil && stat.Type == unix.CGROUP2_SUPER_MAGIC
+}
+
+func observeMountedHeadroom(root string, observeMount func(string) (mountevidence.Fact, error),
+	membership func() processevidence.Fact, read func(string, string) (CgroupHeadroom, error),
+) (CgroupHeadroom, error) {
+	mount, err := observeMount(root)
+	if err != nil || mount.MountPoint != root || mount.Root != "/" {
+		return CgroupHeadroom{}, ErrMountInvalid
+	}
+	before := membership()
+	leaf, ok := processevidence.UnifiedCgroup(before)
+	if !ok {
+		return CgroupHeadroom{}, ErrMembershipInvalid
+	}
+	observed, err := read(root, leaf)
+	after := membership()
+	if err != nil {
+		return CgroupHeadroom{}, err
+	}
+	if before.CgroupRevision != after.CgroupRevision {
+		return CgroupHeadroom{}, ErrMembershipChanged
+	}
+	return observed, nil
 }
