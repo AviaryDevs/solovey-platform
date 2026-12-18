@@ -31,6 +31,8 @@ jobs:
           go-version-file: go.mod
       - run: go mod verify
       - run: go test -race -count=1 -timeout=5m ./...
+      - name: Verify the minimal route evidence build
+        run: go test -race -count=1 -timeout=2m -tags minimal ./network/routeevidence/...
       - name: Verify source ownership and history
         shell: bash
         run: |

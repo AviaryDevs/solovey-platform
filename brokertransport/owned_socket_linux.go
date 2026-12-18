@@ -103,6 +103,9 @@ func BindOwnedSocket(root, name string, gid uint32) (*OwnedSocket, error) {
 	return claimBoundBrokerSocket(listener, path, gid)
 }
 
+// ErrSocketPathNotVacant indicates that a generation path was not verified vacant.
+var ErrSocketPathNotVacant = errors.New("broker socket generation path is not vacant")
+
 // BindFreshCredentialSocket never takes over an existing generation path.
 // Request writer credentials from the first byte, before a peer can connect.
 func BindFreshCredentialSocket(ctx context.Context, root, name string, gid uint32) (*OwnedSocket, error) {
@@ -114,7 +117,7 @@ func BindFreshCredentialSocket(ctx context.Context, root, name string, gid uint3
 		return nil, errors.New("broker socket path exceeds the Unix address limit")
 	}
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-		return nil, errors.New("broker socket generation path is not vacant")
+		return nil, ErrSocketPathNotVacant
 	}
 	config := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
 		var err error
