@@ -4,6 +4,7 @@ package brokertransport
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -69,9 +70,9 @@ func TestOwnedBrokerSocketReplacesOnlyExpectedStaleSocket(t *testing.T) {
 	if err := listener.Close(); err != nil || os.Chown(path, 0, socketGID) != nil || os.Chmod(path, 0o660) != nil {
 		t.Fatal("prepare expected stale socket")
 	}
-	if other, err := BindFreshCredentialSocket(context.Background(), root, name, socketGID); err == nil {
+	if other, err := BindFreshCredentialSocket(context.Background(), root, name, socketGID); !errors.Is(err, ErrSocketPathNotVacant) {
 		_ = other.Close()
-		t.Fatal("fresh-only endpoint accepted a stale socket")
+		t.Fatalf("fresh-only endpoint did not classify the stale socket refusal: %v", err)
 	}
 	set, err := BindOwnedSocket(root, name, socketGID)
 	if err != nil {
