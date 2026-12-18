@@ -59,6 +59,8 @@ jobs:
           git merge-base --is-ancestor a98bdefaf4c555ab3365921992a4be5c60ac26f2 HEAD
           git merge-base --is-ancestor b3735e13733683a1dfa503e29ac11445a35e720f HEAD
           git merge-base --is-ancestor 6057dcd26256234c96a7d1a889bac09657111c47 HEAD
+          git merge-base --is-ancestor 160349ef687a5798d9386bcc79be0c3f8b6d3fe7 HEAD
+          git merge-base --is-ancestor ca05bf116e7cbaead921536b2c8d2e87ca240672 HEAD
           test "$(git rev-parse 04c98fdc03da8d546f1962b49d0b1084d842fa0a:internal/ops/privilegedbroker/server.go)" = \
             "$(git rev-parse a98bdefaf4c555ab3365921992a4be5c60ac26f2:brokerstate/dispatch.go)"
           packages=$(go list -deps -test ./containerfacts ./durablefs ./memoryevidence ./pressureevidence ./mountevidence ./processevidence ./brokerstate ./brokertransport ./fileevidence ./network/localevidence ./network/routeevidence ./network/ordinarypath)
