@@ -1,32 +1,24 @@
-package privilegedbroker
+package brokerstate
 
 import (
 	"context"
-	"errors"
-	"net"
 	"testing"
 	"time"
 )
 
-type revisionAttestor struct {
-	revision string
-	peer     PeerIdentity
-}
+type revisionAttestor struct{ revision string }
 
-func (a revisionAttestor) Attest(context.Context, *net.UnixConn, Role) (PeerIdentity, error) {
-	return a.peer, nil
-}
-func (revisionAttestor) Recheck(context.Context, PeerIdentity, Role) error { return nil }
-func (a revisionAttestor) AuthorityRevision() string                       { return a.revision }
+func (a revisionAttestor) AuthorityRevision() string { return a.revision }
 
 func TestAuthorityRotationFencesOldGenerationAndSupportsRollback(t *testing.T) {
 	first := Digest([]byte("authority-first"))
 	second := Digest([]byte("authority-second"))
-	server, err := NewServer(NewRegistry(), memoryJournal{}, revisionAttestor{revision: first}, "boot")
+	drained := make(chan struct{}, 2)
+	server, err := NewAuthority(revisionAttestor{revision: first}, first, func() { drained <- struct{}{} })
 	if err != nil {
 		t.Fatal(err)
 	}
-	lease, err := server.beginAuthority(context.Background())
+	lease, err := server.Acquire(context.Background())
 	if err != nil || lease.Revision != first {
 		t.Fatalf("initial lease=%+v err=%v", lease, err)
 	}
@@ -34,52 +26,67 @@ func TestAuthorityRotationFencesOldGenerationAndSupportsRollback(t *testing.T) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		rotated <- server.RotateAuthority(ctx, revisionAttestor{revision: second}, second)
+		rotated <- server.Rotate(ctx, revisionAttestor{revision: second}, second)
 	}()
 	select {
 	case <-lease.Context.Done():
 	case <-time.After(time.Second):
 		t.Fatal("retiring generation did not cancel its active lease")
 	}
-	if _, err := server.beginAuthority(context.Background()); err == nil || peerAttestationClass(err) != PeerAttestationGenerationMismatch {
+	if _, err := server.Acquire(context.Background()); err == nil {
 		t.Fatalf("request admitted during retirement: %v", err)
+	}
+	if err := lease.WhileCurrent(func() error { t.Fatal("retiring lease executed a final operation"); return nil }); err == nil {
+		t.Fatal("retiring lease was not fenced")
+	}
+	select {
+	case <-drained:
+	case <-time.After(time.Second):
+		t.Fatal("rotation did not request connection drain")
 	}
 	lease.Release()
 	if err := <-rotated; err != nil {
 		t.Fatal(err)
 	}
-	if server.AuthorityRevision() != second || server.authorityCurrent(first) {
+	if server.Revision() != second || server.Current(first) {
 		t.Fatal("new authority generation was not sealed")
 	}
-	newLease, err := server.beginAuthority(context.Background())
+	newLease, err := server.Acquire(context.Background())
 	if err != nil || newLease.Revision != second {
 		t.Fatalf("new lease=%+v err=%v", newLease, err)
+	}
+	var applied bool
+	if err := newLease.WhileCurrent(func() error { applied = true; return nil }); err != nil || !applied {
+		t.Fatalf("current lease was unable to apply: %v", err)
 	}
 	newLease.Release()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err := server.RotateAuthority(ctx, revisionAttestor{revision: first}, first); err != nil || server.AuthorityRevision() != first {
+	if err := server.Rotate(ctx, revisionAttestor{revision: first}, first); err != nil || server.Revision() != first {
 		t.Fatalf("authority rollback failed: %v", err)
+	}
+	if err := lease.WhileCurrent(func() error { t.Fatal("rollback resurrected a released lease"); return nil }); err == nil {
+		t.Fatal("released lease was not fenced")
 	}
 }
 
 func TestAuthorityRotationTimeoutLeavesFailClosedRetiringFence(t *testing.T) {
 	first := Digest([]byte("authority-timeout-first"))
 	second := Digest([]byte("authority-timeout-second"))
-	server, err := NewServer(NewRegistry(), memoryJournal{}, revisionAttestor{revision: first}, "boot")
+	server, err := NewAuthority(revisionAttestor{revision: first}, first, func() {})
 	if err != nil {
 		t.Fatal(err)
 	}
-	lease, err := server.beginAuthority(context.Background())
+	lease, err := server.Acquire(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
-	if err := server.RotateAuthority(ctx, revisionAttestor{revision: second}, second); err == nil {
+	if err := server.Rotate(ctx, revisionAttestor{revision: second}, second); err == nil {
 		t.Fatal("undrained authority generation unexpectedly rotated")
 	}
-	if _, err := server.beginAuthority(context.Background()); err == nil || !errors.As(err, new(*peerAttestationError)) {
+	if _, err := server.Acquire(context.Background()); err == nil {
 		t.Fatalf("retiring fence reopened after timeout: %v", err)
 	}
 	lease.Release()
@@ -88,11 +95,11 @@ func TestAuthorityRotationTimeoutLeavesFailClosedRetiringFence(t *testing.T) {
 func TestAuthorityRotationRejectsRevisionSubstitution(t *testing.T) {
 	first := Digest([]byte("authority-substitution-first"))
 	second := Digest([]byte("authority-substitution-second"))
-	server, err := NewServer(NewRegistry(), memoryJournal{}, revisionAttestor{revision: first}, "boot")
+	server, err := NewAuthority(revisionAttestor{revision: first}, first, func() {})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := server.RotateAuthority(context.Background(), revisionAttestor{revision: first}, second); err == nil {
+	if err := server.Rotate(context.Background(), revisionAttestor{revision: first}, second); err == nil {
 		t.Fatal("attestor revision substitution unexpectedly accepted")
 	}
 }

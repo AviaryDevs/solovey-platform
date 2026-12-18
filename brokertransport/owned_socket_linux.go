@@ -1,19 +1,19 @@
 //go:build linux
 
-package privilegedbroker
+package brokertransport
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"os"
-	"os/user"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -27,76 +27,36 @@ type standaloneSocketIdentity struct {
 	inode  uint64
 }
 
-type standaloneSocket struct {
-	role     Role
+// OwnedSocket owns a root-created listener and the single filesystem inode
+// at which it was bound. The caller chooses the deployment and role.
+type OwnedSocket struct {
 	path     string
 	listener *net.UnixListener
+	gid      uint32
 	identity standaloneSocketIdentity
 }
 
-func openStandaloneListeners(socketRoot string, socketGID uint32) (*ListenerSet, error) {
-	if !canonicalStandaloneRoot(socketRoot) {
-		return nil, errors.New("standalone broker socket root is not canonical")
-	}
-	if socketGID == 0 {
-		var err error
-		socketGID, err = lookupBrokerGroup()
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := verifyStandaloneDirectory(socketRoot, socketGID); err != nil {
-		return nil, err
-	}
-	mainSocket, err := bindStandaloneSocket(RolePanel, filepath.Join(socketRoot, filepath.Base(DefaultSocketPath)), socketGID)
+func (s *OwnedSocket) Path() string                { return s.path }
+func (s *OwnedSocket) Listener() *net.UnixListener { return s.listener }
+
+// VerifyPath checks that an admitted path still names this socket's inode.
+func (s *OwnedSocket) VerifyPath(path string) error {
+	identity, err := inspectStandaloneSocket(path, s.gid)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := verifyStandaloneDirectory(socketRoot, socketGID); err != nil {
-		_ = mainSocket.close()
-		return nil, err
+	if identity != s.identity {
+		return errors.New("path does not name the owned broker socket")
 	}
-	proofSocket, err := bindStandaloneSocket(RoleSSHProof, filepath.Join(socketRoot, filepath.Base(ProofSocketPath)), socketGID)
-	if err != nil {
-		_ = mainSocket.close()
-		return nil, err
-	}
-	if err := verifyStandaloneDirectory(socketRoot, socketGID); err != nil {
-		_ = mainSocket.close()
-		_ = proofSocket.close()
-		return nil, err
-	}
-	set := &ListenerSet{Listeners: map[Role]*net.UnixListener{
-		RolePanel: mainSocket.listener, RoleSSHProof: proofSocket.listener,
-	}}
-	var once sync.Once
-	set.close = func() error {
-		var closeErr error
-		once.Do(func() {
-			closeErr = errors.Join(mainSocket.close(), proofSocket.close())
-		})
-		return closeErr
-	}
-	return set, nil
+	return nil
 }
 
-func canonicalStandaloneRoot(value string) bool {
-	return value != "" && value != "/" && filepath.IsAbs(value) && filepath.Clean(value) == value && !strings.ContainsAny(value, "\x00\r\n\t")
-}
-
-func lookupBrokerGroup() (uint32, error) {
-	group, err := user.LookupGroup("solovey-ui")
-	if err != nil {
-		return 0, errors.New("standalone broker socket group is unavailable")
+// VerifySocketDirectory verifies a canonical broker-owned directory, not the
+// caller's product-specific rules for admitting its ancestors.
+func VerifySocketDirectory(socketRoot string, socketGID uint32) error {
+	if socketGID == 0 || socketRoot == "" || socketRoot == "/" || !filepath.IsAbs(socketRoot) || filepath.Clean(socketRoot) != socketRoot || strings.ContainsAny(socketRoot, "\x00\r\n\t") {
+		return errors.New("standalone broker socket root is not canonical")
 	}
-	gid, err := strconv.ParseUint(group.Gid, 10, 32)
-	if err != nil || gid == 0 {
-		return 0, errors.New("standalone broker socket group identity is malformed")
-	}
-	return uint32(gid), nil
-}
-
-func verifyStandaloneDirectory(socketRoot string, socketGID uint32) error {
 	info, err := os.Lstat(socketRoot)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != standaloneDirectoryMode.Perm() {
 		return errors.New("standalone broker socket root is unsafe")
@@ -108,21 +68,69 @@ func verifyStandaloneDirectory(socketRoot string, socketGID uint32) error {
 	return nil
 }
 
-func bindStandaloneSocket(role Role, socketPath string, socketGID uint32) (*standaloneSocket, error) {
-	if role != RolePanel && role != RoleSSHProof {
-		return nil, errors.New("standalone broker socket role is invalid")
+func ownedSocketPath(root, name string, gid uint32) (string, error) {
+	if name == "" || name == "." || name == ".." || filepath.Base(name) != name || strings.ContainsAny(name, "\x00\r\n\t") {
+		return "", errors.New("broker socket name is not local to its directory")
 	}
-	if err := prepareStandalonePath(socketPath, socketGID); err != nil {
+	if err := VerifySocketDirectory(root, gid); err != nil {
+		return "", err
+	}
+	return filepath.Join(root, name), nil
+}
+
+// ReapStaleSocket refuses active sockets and unowned filesystem entries.
+func ReapStaleSocket(root, name string, gid uint32) error {
+	path, err := ownedSocketPath(root, name, gid)
+	if err != nil {
+		return err
+	}
+	return prepareStandalonePath(path, gid)
+}
+
+// BindOwnedSocket opens an endpoint after checking any prior socket for staleness.
+func BindOwnedSocket(root, name string, gid uint32) (*OwnedSocket, error) {
+	path, err := ownedSocketPath(root, name, gid)
+	if err != nil {
 		return nil, err
 	}
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socketPath, Net: "unix"})
+	if err := prepareStandalonePath(path, gid); err != nil {
+		return nil, err
+	}
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		return nil, fmt.Errorf("bind standalone broker socket: %w", err)
 	}
-	return claimBoundBrokerSocket(role, listener, socketPath, socketGID)
+	return claimBoundBrokerSocket(listener, path, gid)
 }
 
-func claimBoundBrokerSocket(role Role, listener *net.UnixListener, socketPath string, socketGID uint32) (*standaloneSocket, error) {
+// BindFreshCredentialSocket never takes over an existing generation path.
+// Request writer credentials from the first byte, before a peer can connect.
+func BindFreshCredentialSocket(ctx context.Context, root, name string, gid uint32) (*OwnedSocket, error) {
+	path, err := ownedSocketPath(root, name, gid)
+	if err != nil {
+		return nil, err
+	}
+	if len(path) >= len(unix.RawSockaddrUnix{}.Path) {
+		return nil, errors.New("broker socket path exceeds the Unix address limit")
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		return nil, errors.New("broker socket generation path is not vacant")
+	}
+	config := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
+		var err error
+		controlErr := raw.Control(func(fd uintptr) {
+			err = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_PASSCRED, 1)
+		})
+		return errors.Join(controlErr, err)
+	}}
+	listener, err := config.Listen(ctx, "unix", path)
+	if err != nil {
+		return nil, fmt.Errorf("bind credential broker socket: %w", err)
+	}
+	return claimBoundBrokerSocket(listener.(*net.UnixListener), path, gid)
+}
+
+func claimBoundBrokerSocket(listener *net.UnixListener, socketPath string, socketGID uint32) (*OwnedSocket, error) {
 	// Check inode ownership before unlinking, even on a partial setup failure.
 	listener.SetUnlinkOnClose(false)
 	boundIdentity, identityErr := inspectBoundStandaloneSocket(socketPath)
@@ -144,7 +152,7 @@ func claimBoundBrokerSocket(role Role, listener *net.UnixListener, socketPath st
 		}
 		return nil, err
 	}
-	return &standaloneSocket{role: role, path: socketPath, listener: listener, identity: identity}, nil
+	return &OwnedSocket{path: socketPath, listener: listener, gid: socketGID, identity: identity}, nil
 }
 
 func inspectBoundStandaloneSocket(socketPath string) (standaloneSocketIdentity, error) {
@@ -204,7 +212,7 @@ func inspectStandaloneSocket(socketPath string, socketGID uint32) (standaloneSoc
 	return standaloneSocketIdentity{device: uint64(stat.Dev), inode: uint64(stat.Ino)}, nil
 }
 
-func (s *standaloneSocket) close() error {
+func (s *OwnedSocket) Close() error {
 	if s == nil {
 		return nil
 	}
