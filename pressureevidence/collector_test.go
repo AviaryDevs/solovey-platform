@@ -21,7 +21,13 @@ func TestSystemCollectorHasBoundedTypedInventory(t *testing.T) {
 		}
 		seen[signal.ID] = true
 	}
-	for _, id := range []string{"filesystem.data.free_ratio", "filesystem.temp.free_ratio", "memory.used_ratio", "process.goroutines", "cgroup.memory.used_ratio", "psi.memory.some_avg10"} {
+	for _, id := range []string{
+		"filesystem.data.free_ratio", "filesystem.data.free_bytes", "filesystem.data.free_inode_ratio",
+		"filesystem.temp.free_ratio", "filesystem.temp.free_bytes", "filesystem.temp.free_inode_ratio",
+		"memory.used_ratio", "sqlite.wal.bytes", "sqlite.busy.rate", "process.goroutines",
+		"process.fd.count", "process.fd.used_ratio", "cgroup.memory.used_ratio", "psi.memory.some_avg10",
+		"http.active", "audit.queue.used_ratio", "operations.heavy.active",
+	} {
 		if !seen[id] {
 			t.Errorf("missing %s", id)
 		}

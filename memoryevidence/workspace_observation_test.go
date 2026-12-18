@@ -1,59 +1,50 @@
-package resourcepressure
+package memoryevidence
 
 import (
-	"os"
+	"context"
+	"errors"
 	"testing"
+
+	"github.com/shirou/gopsutil/v4/mem"
 )
 
-func TestMemoryWorkspaceUsesObservedHeadroomAndCapsUnknown(t *testing.T) {
+func TestObserveWorkspaceBudgetCombinesEvidenceConservatively(t *testing.T) {
 	const fallback, ceiling = 6 << 20, 128 << 20
+	const unlimited = ^uint64(0)
+	unknown := errors.New("evidence unavailable")
 	for _, tc := range []struct {
-		name      string
-		available uint64
-		known     bool
-		want      int
+		name     string
+		host     uint64
+		cgroup   uint64
+		hostErr  error
+		groupErr error
+		want     int
 	}{
-		{"normal", 512 << 20, true, 32 << 20},
-		{"large", 8 << 30, true, ceiling},
-		{"tight", 16 << 20, true, 1 << 20},
-		{"no headroom", 0, true, 0},
-		{"no observation", ^uint64(0), false, fallback},
-		{"unknown cgroup, observed low host memory", 16 << 20, false, 1 << 20},
+		{"normal", 512 << 20, unlimited, nil, nil, 32 << 20},
+		{"large", 8 << 30, unlimited, nil, nil, ceiling},
+		{"tight", 8 << 30, 16 << 20, nil, nil, 1 << 20},
+		{"no headroom", 0, unlimited, nil, nil, 0},
+		{"no observation", 0, 0, unknown, unknown, fallback},
+		{"unknown cgroup, observed low host memory", 16 << 20, 0, nil, unknown, 1 << 20},
+		{"unknown host, observed low cgroup headroom", 0, 16 << 20, unknown, nil, 1 << 20},
+		{"unknown host, observed high cgroup headroom", 0, 8 << 30, unknown, nil, fallback},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := workspaceSize(tc.available, tc.known, fallback, ceiling); got != tc.want {
+			host := func(context.Context) (*mem.VirtualMemoryStat, error) {
+				return &mem.VirtualMemoryStat{Total: 8 << 30, Available: tc.host}, tc.hostErr
+			}
+			cgroup := func() (uint64, error) { return tc.cgroup, tc.groupErr }
+			if got := observeWorkspaceBudget(t.Context(), fallback, ceiling, host, cgroup); got != tc.want {
 				t.Fatalf("workspace=%d want %d", got, tc.want)
 			}
 		})
 	}
 }
 
-func TestCgroupWorkspaceHeadroomUsesTightestAncestor(t *testing.T) {
-	const root = "/sys/fs/cgroup"
-	files := map[string]string{
-		"/proc/self/cgroup":    "0::/system.slice/solovey-ui.service\n",
-		"/proc/self/mountinfo": "50 36 0:50 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n",
-		root + "/system.slice/solovey-ui.service/memory.max":     "10000\n",
-		root + "/system.slice/solovey-ui.service/memory.current": "2000\n",
-		root + "/system.slice/memory.max":                        "max\n",
-		root + "/system.slice/memory.high":                       "5000\n",
-		root + "/system.slice/memory.current":                    "3000\n",
-	}
-	read := func(name string) ([]byte, error) {
-		if value, ok := files[name]; ok {
-			return []byte(value), nil
-		}
-		return nil, os.ErrNotExist
-	}
-	if got, err := cgroupWorkspaceHeadroom(read); err != nil || got != 2000 {
-		t.Fatalf("headroom=%d err=%v", got, err)
-	}
-	files[root+"/system.slice/memory.current"] = "6000\n"
-	if got, err := cgroupWorkspaceHeadroom(read); err != nil || got != 0 {
-		t.Fatalf("over soft limit: headroom=%d err=%v", got, err)
-	}
-	files["/proc/self/mountinfo"] = "50 36 0:50 /different /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
-	if _, err := cgroupWorkspaceHeadroom(read); err == nil {
-		t.Fatal("cannot infer headroom when the mount hides ancestors")
+func TestCanceledWorkspaceBudgetDoesNotReadEvidence(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if got := observeWorkspaceBudget(ctx, 32, 64, nil, nil); got != 0 {
+		t.Fatalf("workspace for canceled context=%d", got)
 	}
 }
