@@ -29,16 +29,50 @@ func TestSystemCollectorHasBoundedTypedInventory(t *testing.T) {
 }
 
 func TestBoundedFilesystemUsesRatioWithoutPermanentPressure(t *testing.T) {
-	collector := SystemCollector{Thresholds: []domain.Threshold{
-		{ID: "filesystem.data.free_ratio", Direction: domain.LowerIsWorse, Warning: .20},
-		{ID: "filesystem.data.free_bytes", Direction: domain.LowerIsWorse, Warning: 2 << 30},
-	}}
-	got := collector.boundedFilesystemFreeBytesSignal("filesystem.data.free_bytes", "bounded", 2_090_624*1024, 1_624_158_208)
-	if got.Status != domain.ProviderUnsupported || got.ReasonCode != "bounded" {
-		t.Fatalf("bounded filesystem signal=%#v", got)
+	const total = uint64(2_090_624 * 1024)
+	const free = uint64(1_624_158_208)
+	thresholds := []domain.Threshold{
+		{ID: "filesystem.data.free_ratio", Direction: domain.LowerIsWorse, Warning: .20, Constrained: .10, Critical: .05, Required: true},
+		{ID: "filesystem.data.free_bytes", Direction: domain.LowerIsWorse, Warning: 2 << 30, Constrained: 1 << 30, Critical: 512 << 20, Required: true},
+		{ID: "filesystem.data.free_inode_ratio", Direction: domain.LowerIsWorse, Warning: .10, Constrained: .05, Critical: .02},
+		{ID: "filesystem.temp.free_ratio", Direction: domain.LowerIsWorse, Warning: .20, Constrained: .10, Critical: .05},
+		{ID: "filesystem.temp.free_bytes", Direction: domain.LowerIsWorse, Warning: 2 << 30, Constrained: 1 << 30, Critical: 512 << 20},
 	}
-	got = collector.boundedFilesystemFreeBytesSignal("filesystem.data.free_bytes", "bounded", 16<<30, 3<<30)
-	if got.Status != domain.ProviderSupported || got.Value != float64(3<<30) {
-		t.Fatalf("large filesystem signal=%#v", got)
+	collector := SystemCollector{Thresholds: thresholds}
+	for _, test := range []struct{ id, reason string }{
+		{"filesystem.data.free_bytes", "filesystem_data_absolute_bytes_inapplicable"},
+		{"filesystem.temp.free_bytes", "filesystem_temp_absolute_bytes_inapplicable"},
+	} {
+		got := collector.boundedFilesystemFreeBytesSignal(test.id, test.reason, total, free)
+		if got.Status != domain.ProviderUnsupported || got.ReasonCode != test.reason {
+			t.Fatalf("bounded filesystem signal=%#v", got)
+		}
+		got = collector.boundedFilesystemFreeBytesSignal(test.id, test.reason, 16<<30, 3<<30)
+		if got.Status != domain.ProviderSupported || got.Value != float64(3<<30) {
+			t.Fatalf("large filesystem signal=%#v", got)
+		}
+	}
+	evaluator, err := domain.NewEvaluator(thresholds[:3])
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_800_000_000, 0)
+	var observed domain.Snapshot
+	for range 2 {
+		bytesSignal := collector.boundedFilesystemFreeBytesSignal("filesystem.data.free_bytes", "filesystem_data_absolute_bytes_inapplicable", total, free)
+		ratioSignal := domain.Signal{ID: "filesystem.data.free_ratio", Status: domain.ProviderSupported, Value: float64(free) / float64(total), Unit: "ratio"}
+		inodeSignal := domain.Signal{ID: "filesystem.data.free_inode_ratio", Status: domain.ProviderSupported, Value: .7968, Unit: "ratio"}
+		signals := []domain.Signal{ratioSignal, bytesSignal, inodeSignal}
+		for i := range signals {
+			signals[i].ObservedAt, signals[i].ExpiresAt = now.Unix(), now.Add(domain.DefaultFreshness).Unix()
+		}
+		observed = evaluator.Evaluate(now, signals)
+		if observed.State == domain.StateCritical {
+			t.Fatalf("bounded healthy data filesystem became critical: %#v", observed)
+		}
+		now = now.Add(domain.SampleInterval)
+	}
+	if observed.State != domain.StateNormal {
+		t.Fatalf("bounded healthy data filesystem did not establish normal pressure: %#v", observed)
 	}
 }
