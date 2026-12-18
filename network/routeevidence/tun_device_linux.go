@@ -1,35 +1,31 @@
-//go:build linux && !minimal && !without_zapret
+//go:build linux
 
-package privilegedbroker
+package routeevidence
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	route "github.com/sagernet/netlink"
+	"golang.org/x/sys/unix"
 	"net"
 	"net/netip"
 	"os"
-	"strings"
 	"time"
-
-	"github.com/AviaryDevs/solovey-component-zapret/binding/nftables"
-	"github.com/AviaryDevs/solovey-platform/network/routeevidence"
-	route "github.com/sagernet/netlink"
-	"golang.org/x/sys/unix"
 )
 
-// This broker-owned handle is private to one generation. The Planner
+// PreparedZapretTUN is private to one admitted generation. The Planner
 // validates the scope, but never opens or mutates the TUN device itself.
-type preparedZapretTUN struct {
+type PreparedZapretTUN struct {
 	file    *os.File
 	link    route.Link
 	route   route.Route
 	alias   string
-	forward routeevidence.ZapretTUNForward
+	forward ZapretTUNForward
 }
 
-// Preflight checks access without creating a device or opening it to Panel.
-func checkZapretTUNDevice() error {
+// CheckZapretTUNDevice checks access without creating a device.
+func CheckZapretTUNDevice() error {
 	fd, err := openZapretTUNDevice()
 	if err != nil {
 		return err
@@ -49,12 +45,14 @@ func openZapretTUNDevice() (int, error) {
 	return fd, nil
 }
 
-func prepareZapretTUN(ctx context.Context, s routeevidence.ZapretTUNScope, egress int, mtu uint32, generation string) (_ *preparedZapretTUN, failure error) {
-	ingress, err := routeevidence.CheckZapretTUNScope(ctx, s, egress)
+// PrepareZapretTUN stages the admitted link. The caller supplies the generation alias
+// and is responsible for admitting the scope and holding the protective guards.
+func PrepareZapretTUN(ctx context.Context, s ZapretTUNScope, egress int, mtu uint32, alias string) (_ *PreparedZapretTUN, failure error) {
+	ingress, err := CheckZapretTUNScope(ctx, s, egress)
 	if err != nil {
 		return nil, err
 	}
-	if mtu < 1280 || mtu > 1500 || !validDigest(generation) {
+	if mtu < 1280 || mtu > 1500 || alias == "" {
 		return nil, errors.New("invalid installed Zapret TUN device parameters")
 	}
 	h, err := zapretTUNRouteHandle()
@@ -80,7 +78,7 @@ func prepareZapretTUN(ctx context.Context, s routeevidence.ZapretTUNScope, egres
 			failure = errors.Join(failure, file.Close())
 		}
 	}()
-	request, err := unix.NewIfreq(routeevidence.ZapretTUNName)
+	request, err := unix.NewIfreq(ZapretTUNName)
 	if err != nil {
 		return nil, err
 	}
@@ -88,24 +86,23 @@ func prepareZapretTUN(ctx context.Context, s routeevidence.ZapretTUNScope, egres
 	if err := unix.IoctlIfreq(fd, unix.TUNSETIFF, request); err != nil {
 		return nil, fmt.Errorf("create exclusive Zapret TUN device: %w", err)
 	}
-	link, err := h.LinkByName(routeevidence.ZapretTUNName)
+	link, err := h.LinkByName(ZapretTUNName)
 	if err != nil {
 		return nil, err
 	}
-	alias := zapretTUNAliasPrefix + generation
 	if err := h.LinkSetAlias(link, alias); err != nil {
 		return nil, err
 	}
 	if err := h.LinkSetMTU(link, int(mtu)); err != nil {
 		return nil, err
 	}
-	forward := routeevidence.ZapretTUNForward{Scope: s, IngressIfIndex: ingress, DeviceIfIndex: link.Attrs().Index}
+	forward := ZapretTUNForward{Scope: s, IngressIfIndex: ingress, DeviceIfIndex: link.Attrs().Index}
 	table.LinkIndex, table.Scope, table.Protocol = forward.DeviceIfIndex, route.SCOPE_LINK, unix.RTPROT_STATIC
 	table.Dst = &net.IPNet{IP: s.Destination.Addr().AsSlice(), Mask: net.CIDRMask(s.Destination.Bits(), s.Destination.Addr().BitLen())}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return &preparedZapretTUN{file: file, link: link, route: table, alias: alias, forward: forward}, nil
+	return &PreparedZapretTUN{file: file, link: link, route: table, alias: alias, forward: forward}, nil
 }
 
 func zapretTUNRouteHandle() (*route.Handle, error) {
@@ -120,15 +117,16 @@ func zapretTUNRouteHandle() (*route.Handle, error) {
 	return h, nil
 }
 
-func (t *preparedZapretTUN) forwardPlan() *routeevidence.ZapretTUNForward {
+func (t *PreparedZapretTUN) ForwardPlan() *ZapretTUNForward {
 	if t == nil {
 		return nil
 	}
-	return &t.forward
+	plan := t.forward
+	return &plan
 }
 
 // Activate only after both guards exist. Do not replace another owner's route.
-func (t *preparedZapretTUN) activate() error {
+func (t *PreparedZapretTUN) Activate() error {
 	h, err := zapretTUNRouteHandle()
 	if err != nil {
 		return err
@@ -145,7 +143,7 @@ func (t *preparedZapretTUN) activate() error {
 
 // Reserve only the listener and its synthetic peer. The prefix in the Core
 // config still determines the native stack's address and broadcast handling.
-func (t *preparedZapretTUN) activateLocalTCP(h *route.Handle) error {
+func (t *PreparedZapretTUN) activateLocalTCP(h *route.Handle) error {
 	address := t.forward.Scope.LocalTCP
 	if !address.IsValid() {
 		return nil
@@ -173,23 +171,19 @@ func (t *preparedZapretTUN) activateLocalTCP(h *route.Handle) error {
 	return nil
 }
 
-const zapretTUNAliasPrefix = "solovey-zapret:"
-
-// A retained reservation is considered only in preflight. Acquisition still
-// requires the old device to be gone and creates a new exclusive descriptor.
-func zapretTUNReservationIndex(link route.Link, activeID string, canVerifyRetained bool) int {
+// A link with an admitted alias must still be the exclusive nonpersistent TUN.
+func matchingZapretTUNIndex(link route.Link, matchAlias func(string) bool) int {
 	tun, ok := link.(*route.Tuntap)
-	if !ok || tun == nil || tun.Name != routeevidence.ZapretTUNName || tun.Index <= 0 ||
-		tun.Mode != route.TUNTAP_MODE_TUN || !tun.NonPersist {
-		return 0
-	}
-	revision, ok := strings.CutPrefix(tun.Alias, zapretTUNAliasPrefix)
-	if !ok || !validDigest(revision) ||
-		(activeID == "" && !canVerifyRetained) || (activeID != "" && revision != activeID) {
+	if !ok || tun == nil || tun.Name != ZapretTUNName || tun.Index <= 0 ||
+		tun.Mode != route.TUNTAP_MODE_TUN || !tun.NonPersist || matchAlias == nil || !matchAlias(tun.Alias) {
 		return 0
 	}
 	return tun.Index
 }
+
+// File returns the staged device descriptor. The handle retains ownership
+// until Close; consumers must not close the borrowed descriptor.
+func (t *PreparedZapretTUN) File() *os.File { return t.file }
 
 func exactZapretTUNHostPrefix(network *net.IPNet, address netip.Addr) bool {
 	bits, width := network.Mask.Size()
@@ -205,20 +199,22 @@ func exactZapretTUNPeerRoute(candidate route.Route, peer netip.Addr, ifindex int
 		len(candidate.Gw) == 0 && len(candidate.MultiPath) == 0 && candidate.Via == nil && candidate.NewDst == nil && candidate.Encap == nil
 }
 
-// Validate both parts of the listener reservation before making any exception
-// for a preflight while the previous Core still holds its TUN descriptor.
-func checkZapretTUNAddresses(ctx context.Context, scope *routeevidence.ZapretTUNScope, activeID string,
-	verifyRetained func(context.Context, *routeevidence.ZapretTUNScope) error,
-) error {
+// ObserveZapretTUNReservation verifies that both parts of the reserved local
+// socket path are absent or belong to one exact admitted device. A true result
+// is kernel evidence, not authorization to retain or adopt that device.
+func ObserveZapretTUNReservation(ctx context.Context, scope ZapretTUNScope, matchAlias func(string) bool) (bool, error) {
+	if ctx == nil || !scope.LocalTCP.IsValid() || !scope.LocalTCP.Next().IsValid() {
+		return false, errors.New("invalid Zapret TUN listener scope")
+	}
 	address, peer := scope.LocalTCP, scope.LocalTCP.Next()
 	h, err := zapretTUNRouteHandle()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer h.Close()
 	var activeIndex int
-	if link, err := h.LinkByName(routeevidence.ZapretTUNName); err == nil {
-		activeIndex = zapretTUNReservationIndex(link, activeID, verifyRetained != nil)
+	if link, err := h.LinkByName(ZapretTUNName); err == nil {
+		activeIndex = matchingZapretTUNIndex(link, matchAlias)
 	}
 	family := route.FAMILY_V4
 	if address.Is6() {
@@ -226,7 +222,7 @@ func checkZapretTUNAddresses(ctx context.Context, scope *routeevidence.ZapretTUN
 	}
 	addresses, err := h.AddrList(nil, family)
 	if err != nil {
-		return fmt.Errorf("inspect local address ownership: %w", err)
+		return false, fmt.Errorf("inspect local address ownership: %w", err)
 	}
 	var localReserved bool
 	for _, candidate := range addresses {
@@ -234,14 +230,14 @@ func checkZapretTUNAddresses(ctx context.Context, scope *routeevidence.ZapretTUN
 			continue
 		}
 		if localReserved || activeIndex == 0 || candidate.LinkIndex != activeIndex || !exactZapretTUNHostPrefix(candidate.IPNet, address) {
-			return errors.New("the reserved TCP addresses intersect a Host interface subnet")
+			return false, errors.New("the reserved TCP addresses intersect a Host interface subnet")
 		}
 		localReserved = true
 	}
 	table := route.Route{Table: unix.RT_TABLE_MAIN}
 	paths, err := h.RouteListFiltered(family, &table, route.RT_FILTER_TABLE)
 	if err != nil {
-		return fmt.Errorf("inspect TCP peer route ownership: %w", err)
+		return false, fmt.Errorf("inspect TCP peer route ownership: %w", err)
 	}
 	var peerReserved bool
 	for _, candidate := range paths {
@@ -253,41 +249,19 @@ func checkZapretTUNAddresses(ctx context.Context, scope *routeevidence.ZapretTUN
 			continue
 		}
 		if peerReserved || !exactZapretTUNPeerRoute(candidate, peer, activeIndex) {
-			return errors.New("the reserved TCP addresses intersect an existing Host route")
+			return false, errors.New("the reserved TCP addresses intersect an existing Host route")
 		}
 		peerReserved = true
 	}
 	if localReserved != peerReserved {
-		return errors.New("the installed TUN TCP reservation is incomplete")
+		return false, errors.New("the installed TUN TCP reservation is incomplete")
 	}
-	if localReserved && activeID == "" {
-		return verifyRetained(ctx, scope)
-	}
-	return ctx.Err()
-}
-
-// Validate the current scope against the deny owner confirmed in the systemd
-// file descriptor store. This opens only an observer and cannot adopt the TUN.
-func (z *installedZapret) verifyRetainedTUN(ctx context.Context, scope *routeevidence.ZapretTUNScope, replies bool) error {
-	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	defer unix.Close(fd)
-	namespace, err := socketNetNSCookie(fd)
-	if err != nil {
-		return err
-	}
-	deny, err := nftables.ObserveZapretDenyTableForIngress(ctx, namespace, z.server.BootID, z.deny.port, z.deny.inode, scope, replies)
-	if err != nil {
-		return fmt.Errorf("previous TUN scope has no verified retained deny: %w", err)
-	}
-	return deny.Close()
+	return localReserved, ctx.Err()
 }
 
 // Revoke the link, not merely the broker's copy of the FD. The retained
 // guard is required when broker death prevents this method from running.
-func (t *preparedZapretTUN) close() error {
+func (t *PreparedZapretTUN) Close() error {
 	h, err := zapretTUNRouteHandle()
 	if err != nil {
 		return errors.Join(err, t.file.Close())
@@ -295,7 +269,7 @@ func (t *preparedZapretTUN) close() error {
 	defer h.Close()
 	live, err := h.LinkByIndex(t.forward.DeviceIfIndex)
 	var missing route.LinkNotFoundError
-	if err == nil && (live.Attrs().Name != routeevidence.ZapretTUNName || live.Attrs().Alias != t.alias) {
+	if err == nil && (live.Attrs().Name != ZapretTUNName || live.Attrs().Alias != t.alias) {
 		err = errors.New("refusing to retire a replaced Zapret TUN link")
 	} else if err == nil {
 		err = h.LinkDel(live)
